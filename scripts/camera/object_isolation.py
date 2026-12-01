@@ -11,7 +11,7 @@ Lop nay them:
   * trang thai (JSON) cho GET /status.
 
 Toa do o day van la PIXEL anh mau (depth da align theo RGB) + chieu cao (mm) so voi bang tai.
-Quy doi sang toa do robot la buoc sau.
+Quy doi sang toa do robot va gui cho GUI: camera/robot_link.py.
 """
 
 import sys
@@ -92,6 +92,16 @@ class ObjectIsolator:
             return dict(self._status)
 
     # ------------------------------------------------------------------ luong camera
+    def tracks(self):
+        """Tat ca vat dang theo doi (ke ca vua mat dau)."""
+        return list(self._tracker.tracks)
+
+    def plane_model(self):
+        """(he so 1/Z = a*u + b*v + c, khoang cach d mm, do troi mm) hoac None neu chua hieu chinh."""
+        if self._det is None:
+            return None
+        return tuple(self._plane["coef"]), self._det.d, float(self._det.offset)
+
     def _set_plane(self, plane):
         self._plane = plane
         self._det = mh.Detector(plane, self.shape)
