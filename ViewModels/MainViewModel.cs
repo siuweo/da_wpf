@@ -243,7 +243,7 @@ namespace DUC_GUI.ViewModels
         private string _inputDelayMs = "500";
         public string InputDelayMs { get => _inputDelayMs; set => Set(ref _inputDelayMs, value); }
 
-        public int[] GpioPinOptions { get; } = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        public int[] GpioPinOptions { get; } = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
         private int _inputGpioPin = 2;
         public int InputGpioPin { get => _inputGpioPin; set => Set(ref _inputGpioPin, value); }

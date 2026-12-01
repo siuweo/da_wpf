@@ -1,0 +1,246 @@
+"""Quy doi vat tu pixel sang toa do ROBOT (cam2robot.json) va gui cho GUI qua TCP (cong 7500).
+
+Moi vat duoc gui DUNG 1 LAN, khi vat sap ra khoi ROI: lay frame cuoi cung vat con nam tron trong ROI
+(vi tri moi nhat -> IPC du doan it nhat). GUI chuyen thanh lenh PICK; IPC tu tinh diem gap vat.
+
+Quy doi 1 diem (u, v) tren MAT TREN cua vat cao h (mm so voi bang tai):
+    Z_bang_tai(u, v) = 1 / (a*u + b*v + c)                    (mat phang plane_live.json)
+    Z_mat_tren       = Z_bang_tai * (1 - (h + troi) / d)      (dao nguoc cong thuc chieu cao cua Detector)
+    p_cam            = deproject(intrinsics mau, (u, v), Z_mat_tren)
+    p_robot          = R @ p_cam + t                          (T trong cam2robot.json)
+
+Goi tin (1 dong JSON):
+    {"Device":"Camera","camera_detect_id":1,"track_id":7,"x":..,"y":..,"z":..,"theta":..,
+     "vx":..,"vy":..,"age_ms":..,"h_mm":..,"len_mm":..,"wid_mm":..,"speed_mm_s":..}
+  x, y      : tam vat (he robot, mm) tai thoi diem chup frame do, da cong TRIM_MM doc bang tai
+  z         : SEND_Z_MM (tam thoi co dinh, de thu bam theo vat) hoac belt_z_mm + h
+  theta     : goc canh dai cua vat trong he robot (do, (-90, 90]) + THETA_OFFSET_DEG
+  vx, vy    : van toc bang tai (mm/s, he robot) do tu cac vat da di qua. Chua do duoc -> khong gui,
+              GUI dung Vx/Vy bang tai trong cai dat
+  age_ms    : tu luc chup frame toi luc gui (GUI cong them do tre cua no)
+"""
+
+import json
+import queue
+import socket
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+
+# ====================== CAU HINH ======================
+GUI_HOST, GUI_PORT = "127.0.0.1", 7500
+DETECT_ID = 1               # camera_detect_id: loai vat (GUI chon nhanh IF theo so nay). Tam thoi co dinh
+SEND_Z_MM = 130.0           # Z gui cho robot (mm). None = belt_z_mm + chieu cao vat (mat tren)
+TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
+THETA_OFFSET_DEG = 0.0      # goc kep = goc canh dai vat + muc nay
+MIN_INSIDE_FRAMES = 5       # vat phai nam tron trong ROI >= bay nhieu frame moi gui
+SPEED_MIN_FRAMES = 10       # can >= bay nhieu frame cua 1 vat de do van toc bang tai
+SPEED_ALPHA = 0.3           # lam muot van toc bang tai giua cac vat
+SPEED_MAX_MM_S = 1000.0     # van toc do duoc ngoai [0, muc nay] -> bo
+HIST_LEN = 90               # so frame giu lai moi vat de do van toc
+MAX_SEND_AGE_MS = 2000.0    # goi cho gui qua lau (mat ket noi GUI) -> bo
+INTR_TOL = 0.005            # intrinsics lech > 0.5 % so voi luc hieu chinh -> canh bao
+# ======================================================
+
+
+def now_ms():
+    return time.time() * 1000.0
+
+
+def _long_side(w, h, a):
+    """Hinh chu nhat OpenCV (w, h, goc) -> (dai, rong, goc canh dai trong (-90, 90])."""
+    if w < h:
+        w, h, a = h, w, a + 90.0
+    return w, h, (a + 90.0) % 180.0 - 90.0
+
+
+def _wrap90(deg):
+    return (deg + 90.0) % 180.0 - 90.0
+
+
+class GuiSender:
+    """Luong rieng gui JSON cho GUI; tu ket noi lai, khong bao gio chan luong camera."""
+
+    def __init__(self, host, port):
+        self.host, self.port = host, port
+        self.connected = False
+        self.sent = 0
+        self._q = queue.Queue(maxsize=100)
+        self._sock = None
+        self._last_err_log = 0.0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def send(self, msg, t_capture_ms):
+        try:
+            self._q.put_nowait((msg, t_capture_ms))
+        except queue.Full:
+            print("[ROBOT] Hang doi gui day - bo vat.")
+
+    def _connect(self):
+        try:
+            s = socket.create_connection((self.host, self.port), timeout=1.0)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._sock, self.connected = s, True
+            print(f"[ROBOT] Da ket noi GUI {self.host}:{self.port}")
+            return True
+        except OSError as exc:
+            if time.time() - self._last_err_log > 10.0:
+                print(f"[ROBOT] Chua ket noi duoc GUI {self.host}:{self.port} ({exc}) - GUI da mo chua?")
+                self._last_err_log = time.time()
+            return False
+
+    def _run(self):
+        while True:
+            msg, t_capture = self._q.get()
+            while True:
+                age = now_ms() - t_capture
+                if age > MAX_SEND_AGE_MS:
+                    print(f"[ROBOT] Bo vat #{msg['track_id']}: khong gui duoc trong {age:.0f} ms.")
+                    break
+                if self._sock is None and not self._connect():
+                    time.sleep(0.2)
+                    continue
+                msg["age_ms"] = round(max(0.0, age), 1)
+                try:
+                    self._sock.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+                    self.sent += 1
+                    break
+                except OSError as exc:
+                    print(f"[ROBOT] Mat ket noi GUI ({exc}) - thu lai.")
+                    self._sock.close()
+                    self._sock, self.connected = None, False
+
+
+class RobotLink:
+    """Goi update() moi frame (luong camera). status() an toan goi tu luong khac."""
+
+    def __init__(self, cal_path, host=GUI_HOST, port=GUI_PORT, trim_mm=TRIM_MM, send_z=SEND_Z_MM):
+        cal = json.loads(Path(cal_path).read_text(encoding="utf-8"))
+        T = np.array(cal["T_cam_to_robot"], dtype=np.float64)
+        self.R, self.t = T[:3, :3], T[:3, 3]
+        d = np.array(cal["belt_dir"], dtype=np.float64)[:2]
+        self.dir = d / np.linalg.norm(d)                 # chieu bang tai chay (XY robot, don vi)
+        self.belt_z = float(cal["belt_z_mm"])
+        self.cal_intr = cal.get("intrinsics")
+        self.trim, self.send_z = float(trim_mm), send_z
+        self.intr = None
+        self.speed = None                                # mm/s doc theo self.dir
+        self._st = {}                                    # Track -> trang thai
+        self._last = None
+        self._lock = threading.Lock()
+        self.sender = GuiSender(host, port)
+        print(f"[ROBOT] {Path(cal_path).name}: RMS {cal.get('rms_mm', '?')} mm ({cal.get('time', '?')}), "
+              f"bang tai ({self.dir[0]:+.3f}, {self.dir[1]:+.3f}), Z bang tai {self.belt_z:.1f} mm | "
+              f"gui Z = {'%.1f (co dinh)' % send_z if send_z is not None else 'mat tren vat'}, "
+              f"trim {self.trim:+.1f} mm -> GUI {host}:{port}")
+
+    # ------------------------------------------------------------------ hinh hoc
+    def set_intrinsics(self, intr):
+        """intr: rs.intrinsics (camera that) hoac dict pinhole {fx, fy, ppx, ppy} (phat lai video)."""
+        self.intr = intr
+        if isinstance(intr, dict):
+            print("[ROBOT] CANH BAO: khong co intrinsics that (phat lai video) - dung pinhole xap xi.")
+            return
+        c = self.cal_intr
+        if not c:
+            return
+        live = {"width": intr.width, "height": intr.height, "fx": intr.fx, "fy": intr.fy,
+                "ppx": intr.ppx, "ppy": intr.ppy}
+        bad = [k for k in ("width", "height") if live[k] != c[k]]
+        bad += [k for k in ("fx", "fy", "ppx", "ppy") if abs(live[k] - c[k]) > INTR_TOL * c["fx"]]
+        if bad:
+            print(f"[ROBOT] CANH BAO: intrinsics khac luc hieu chinh ({', '.join(bad)}) - "
+                  "cai dat camera da doi? Hieu chinh lai cam2robot.")
+
+    def _deproject(self, u, v, z):
+        if isinstance(self.intr, dict):
+            i = self.intr
+            return np.array([(u - i["ppx"]) / i["fx"] * z, (v - i["ppy"]) / i["fy"] * z, z])
+        import pyrealsense2 as rs
+        return np.array(rs.rs2_deproject_pixel_to_point(self.intr, [float(u), float(v)], float(z)))
+
+    def to_robot(self, u, v, h, plane):
+        """Diem tren mat tren vat (cao h mm) tai pixel (u, v) -> toa do robot (mm)."""
+        (a, b, c), d, off = plane
+        z = (1.0 - (h + off) / d) / (a * u + b * v + c)
+        return self.R @ self._deproject(u, v, z) + self.t
+
+    # ------------------------------------------------------------------ moi frame
+    def update(self, tracks, plane, t_capture_ms):
+        """tracks: TAT CA vat dang theo doi (mh.Tracker.tracks); plane: (coef, d, troi) hoac None;
+        t_capture_ms: thoi diem chup frame (time.time() * 1000)."""
+        if self.intr is None or plane is None:
+            return
+        for tr in tracks:
+            st = self._st.setdefault(tr, {"inside": 0, "sent": False, "snap": None,
+                                          "hist": deque(maxlen=HIST_LEN)})
+            if st["sent"]:
+                continue
+            fresh_inside = tr.misses == 0 and not tr.obj["border"]
+            if fresh_inside:
+                st["inside"] += 1
+                st["snap"] = self._measure(tr, plane, t_capture_ms)
+                st["hist"].append((t_capture_ms / 1000.0, st["snap"]["xy"]))
+            elif st["inside"] >= MIN_INSIDE_FRAMES:       # bat dau cham bien / mat dau -> dang ra khoi ROI
+                self._send(tr.id, st)
+        alive = set(tracks)
+        for tr in [k for k in self._st if k not in alive]:
+            st = self._st.pop(tr)
+            if not st["sent"] and st["inside"] >= MIN_INSIDE_FRAMES:
+                self._send(tr.id, st)
+
+    def _measure(self, tr, plane, t_ms):
+        h = tr.height_now()
+        length, width, ang = _long_side(tr.w, tr.h, tr.a)
+        c = np.array([tr.cx, tr.cy])
+        e1 = np.array([np.cos(np.radians(ang)), np.sin(np.radians(ang))])
+        e2 = np.array([-e1[1], e1[0]])
+        p0 = self.to_robot(*c, h, plane)
+        pl = self.to_robot(*(c + e1 * length / 2), h, plane) - self.to_robot(*(c - e1 * length / 2), h, plane)
+        pw = self.to_robot(*(c + e2 * width / 2), h, plane) - self.to_robot(*(c - e2 * width / 2), h, plane)
+        return {"xy": p0[:2], "theta": _wrap90(np.degrees(np.arctan2(pl[1], pl[0]))),
+                "h": h, "len": float(np.hypot(*pl[:2])), "wid": float(np.hypot(*pw[:2])), "t_ms": t_ms}
+
+    def _belt_speed(self, hist):
+        """Van toc doc bang tai cua 1 vat (mm/s): do doc duong thang vi tri theo thoi gian."""
+        if len(hist) < SPEED_MIN_FRAMES:
+            return None
+        t = np.array([h[0] for h in hist])
+        s = np.array([h[1] @ self.dir for h in hist])
+        if np.ptp(t) <= 0:
+            return None
+        k = float(np.polyfit(t - t[0], s, 1)[0])
+        return k if 0.0 <= k <= SPEED_MAX_MM_S else None
+
+    def _send(self, tid, st):
+        st["sent"] = True
+        k = self._belt_speed(st["hist"])
+        if k is not None:
+            self.speed = k if self.speed is None else self.speed + SPEED_ALPHA * (k - self.speed)
+        snap = st["snap"]
+        xy = snap["xy"] + self.trim * self.dir
+        z = self.send_z if self.send_z is not None else self.belt_z + snap["h"]
+        msg = {"Device": "Camera", "camera_detect_id": DETECT_ID, "track_id": tid,
+               "x": round(float(xy[0]), 2), "y": round(float(xy[1]), 2), "z": round(float(z), 2),
+               "theta": round(float(_wrap90(snap["theta"] + THETA_OFFSET_DEG)), 2),
+               "h_mm": round(snap["h"], 1), "len_mm": round(snap["len"], 1), "wid_mm": round(snap["wid"], 1)}
+        if self.speed is not None:
+            v = self.speed * self.dir
+            msg.update(vx=round(float(v[0]), 2), vy=round(float(v[1]), 2), speed_mm_s=round(self.speed, 1))
+        self.sender.send(msg, snap["t_ms"])
+        speed = f"{self.speed:.1f} mm/s" if self.speed is not None else "chua do (GUI dung cai dat)"
+        print(f"[ROBOT] Gui vat #{tid}: X {msg['x']:.1f} Y {msg['y']:.1f} Z {msg['z']:.1f} "
+              f"goc {msg['theta']:+.1f} | cao {snap['h']:.1f} mm, {snap['len']:.0f}x{snap['wid']:.0f} mm"
+              f" | bang tai {speed}")
+        with self._lock:
+            self._last = dict(msg)
+
+    def status(self):
+        with self._lock:
+            last = self._last
+        return {"enabled": True, "gui_connected": self.sender.connected, "sent": self.sender.sent,
+                "belt_speed_mm_s": None if self.speed is None else round(self.speed, 1),
+                "trim_mm": self.trim, "send_z": self.send_z, "last": last}

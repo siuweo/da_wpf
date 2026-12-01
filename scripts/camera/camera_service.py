@@ -17,10 +17,14 @@ Camera that nap cau hinh d455.json (xuat tu RealSense Viewer) neu co - phai GION
 
 Depth da duoc align theo RGB -> pixel (u, v) tren cac anh la cung mot diem.
 
+Neu co cam2robot.json (calibrate_cam2robot.py fit): moi vat duoc quy doi sang toa do robot va gui
+1 lan cho GUI (TCP 7500) khi sap ra khoi ROI - xem camera/robot_link.py. Khong co file / --no-robot: khong gui.
+
 Cach chay (tu thu muc du an):
     python camera/camera_service.py                       # D455 that
     python camera/camera_service.py --replay rgb.mp4 depth_color.mp4   # phat lai video da ghi
     python camera/camera_service.py --host 0.0.0.0        # cho phep may khac trong mang xem
+    python camera/camera_service.py --trim 10             # bu lech doc bang tai +10 mm khi gui cho robot
 
 Ctrl+C de dung.
 """
@@ -36,6 +40,7 @@ import cv2
 import numpy as np
 
 from object_isolation import ROOT, ObjectIsolator, mh
+from robot_link import GUI_HOST, GUI_PORT, TRIM_MM, RobotLink, now_ms
 
 # ====================== CAU HINH ======================
 WIDTH = 640                # anh mau; depth duoc align ve kich thuoc nay (ROI + mat phang tinh theo no)
@@ -49,6 +54,7 @@ BOUNDARY = "frame"
 D455_JSON = ROOT / "d455.json"
 PLANE_LIVE = ROOT / "plane_live.json"
 PLANE_REPLAY = ROOT / "plane.json"
+CAL_FILE = ROOT / "cam2robot.json"
 DEPTH_EXPOSURE_US = None   # None = theo JSON. Vd 6000: tat auto, 6 ms (giam nhoe khi bang tai chay)
 CHANNELS = ("color", "depth", "height")
 # ======================================================
@@ -115,19 +121,27 @@ img{max-width:32%;border:1px solid #444;vertical-align:top}pre{font-size:12px}</
 class Service:
     """Gan nguon anh, bo tach vat va HTTP. Bo tach vat duoc tao o frame dau (khi biet kich thuoc anh)."""
 
-    def __init__(self, hub, plane_file, source):
+    def __init__(self, hub, plane_file, source, link=None):
         self.hub = hub
         self.plane_file = plane_file
         self.source = source
+        self.link = link
         self.iso = None
         self._iso_ready = threading.Event()
 
-    def on_frame(self, color, depth_bgr, z_roi_mm):
-        """color: BGR; depth_bgr: depth gia mau ca frame; z_roi_mm: depth (mm) vung ROI, NaN = khong hop le."""
+    def set_intrinsics(self, intr):
+        if self.link is not None:
+            self.link.set_intrinsics(intr)
+
+    def on_frame(self, color, depth_bgr, z_roi_mm, t_capture_ms):
+        """color: BGR; depth_bgr: depth gia mau ca frame; z_roi_mm: depth (mm) vung ROI, NaN = khong hop le;
+        t_capture_ms: thoi diem chup (time.time() * 1000)."""
         if self.iso is None:
             self.iso = ObjectIsolator(color.shape[:2], self.plane_file, self.source)
             self._iso_ready.set()
         result = self.iso.process(z_roi_mm)
+        if result is not None and self.link is not None:
+            self.link.update(self.iso.tracks(), self.iso.plane_model(), t_capture_ms)
         if self.hub.has_clients:
             frames = {"color": self.iso.draw(color, result), "height": self.iso.height_view(result)}
             if depth_bgr is not None:      # nguon bo qua to mau depth khi chua co nguoi xem
@@ -135,7 +149,9 @@ class Service:
             self.hub.publish(frames)
 
     def status(self):
-        return self.iso.status() if self.iso is not None else {"calibrated": False, "error": "Chua co frame"}
+        st = self.iso.status() if self.iso is not None else {"calibrated": False, "error": "Chua co frame"}
+        st["robot"] = self.link.status() if self.link is not None else {"enabled": False}
+        return st
 
     def calibrate(self):
         if not self._iso_ready.wait(3.0):
@@ -218,9 +234,21 @@ def depth_to_colormap(depth_m):
 
 
 # ---------------------------------------------------------------------------
-# Nguon anh: D455 that hoac phat lai video. Moi nguon goi on_frame(color_bgr, depth_bgr, z_roi_mm).
+# Nguon anh: D455 that hoac phat lai video. Moi nguon goi service.set_intrinsics(...) 1 lan roi
+# service.on_frame(color_bgr, depth_bgr, z_roi_mm, t_capture_ms) moi frame.
 # ---------------------------------------------------------------------------
-def run_realsense(hub, on_frame, json_path):
+def capture_time_ms(rs, frame):
+    """Thoi diem chup (time.time() * 1000). Dung timestamp cua camera neu o mien global time (da dong bo
+    voi dong ho may), khong thi lay luc nhan frame."""
+    t_now = now_ms()
+    if frame.get_frame_timestamp_domain() == rs.timestamp_domain.global_time:
+        t = frame.get_timestamp()
+        if 0.0 <= t_now - t < 1000.0:
+            return t
+    return t_now
+
+
+def run_realsense(hub, service, json_path):
     import pyrealsense2 as rs
     from live_max_height import apply_json, find_d455   # cung cach nap cau hinh voi ban do truc tiep
 
@@ -246,6 +274,8 @@ def run_realsense(hub, on_frame, json_path):
     config.enable_stream(rs.stream.depth, dw, dh, rs.format.z16, dfps)
     profile = pipeline.start(config)
     try:
+        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        service.set_intrinsics(intr)
         depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
         to_mm = np.float32(depth_scale * 1000.0)
         align = rs.align(rs.stream.color)
@@ -263,15 +293,17 @@ def run_realsense(hub, on_frame, json_path):
             z_roi = z16_roi.astype(np.float32) * to_mm
             z_roi[z16_roi == 0] = np.nan
             depth_bgr = depth_to_colormap(z16.astype(np.float32) * depth_scale) if hub.has_clients else None
-            on_frame(color, depth_bgr, z_roi)
+            service.on_frame(color, depth_bgr, z_roi, capture_time_ms(rs, color_frame))
     finally:
         pipeline.stop()
 
 
-def run_replay(hub, on_frame, rgb_path, depth_path):
+def run_replay(hub, service, rgb_path, depth_path):
     """Phat lai rgb.mp4 + depth_color.mp4 (lap lai) theo dung FPS cua video. Depth giai ma tu mau JET."""
     print("Dang dung bang giai ma depth gia mau (vai giay)...")
     lut = mh.build_jet_lut()
+    f = (WIDTH / 2) / np.tan(np.radians(mh.HFOV_DEG / 2))
+    service.set_intrinsics({"fx": f, "fy": f, "ppx": WIDTH / 2, "ppy": HEIGHT / 2})
     while hub.running:
         rgb_cap, depth_cap = cv2.VideoCapture(rgb_path), cv2.VideoCapture(depth_path)
         if not rgb_cap.isOpened() or not depth_cap.isOpened():
@@ -286,7 +318,7 @@ def run_replay(hub, on_frame, rgb_path, depth_path):
                 if not ok1 or not ok2:
                     break
                 sl = mh.roi_slices(depth_bgr.shape[:2])
-                on_frame(color, depth_bgr, mh.jet_to_depth_m(depth_bgr[sl], lut) * 1000.0)
+                service.on_frame(color, depth_bgr, mh.jet_to_depth_m(depth_bgr[sl], lut) * 1000.0, now_ms())
                 next_t += period
                 time.sleep(max(0.0, next_t - time.perf_counter()))
         finally:
@@ -304,11 +336,23 @@ def main():
     ap.add_argument("--json", type=Path, default=D455_JSON, help="cau hinh D455 tu RealSense Viewer")
     ap.add_argument("--plane", type=Path, default=None,
                     help="file mat phang bang tai (mac dinh plane_live.json; --replay: plane.json)")
+    ap.add_argument("--cal", type=Path, default=CAL_FILE, help="ket qua hieu chinh camera -> robot")
+    ap.add_argument("--gui", default=f"{GUI_HOST}:{GUI_PORT}", help="GUI nhan vat (HOST:PORT)")
+    ap.add_argument("--trim", type=float, default=TRIM_MM, help="bu lech doc bang tai (mm, + = theo chieu chay)")
+    ap.add_argument("--no-robot", action="store_true", help="khong gui vat cho GUI")
     args = ap.parse_args()
 
     plane = args.plane or (PLANE_REPLAY if args.replay else PLANE_LIVE)
+    link = None
+    if args.no_robot:
+        print("[ROBOT] Tat gui vat cho GUI (--no-robot).")
+    elif not args.cal.exists():
+        print(f"[ROBOT] CANH BAO: chua co {args.cal} - KHONG gui vat cho GUI. Chay calibrate_cam2robot.py fit truoc.")
+    else:
+        host, _, port = args.gui.rpartition(":")
+        link = RobotLink(args.cal, host or GUI_HOST, int(port), args.trim)
     hub = FrameHub(CHANNELS)
-    service = Service(hub, plane, "replay " + args.replay[1] if args.replay else "live D455")
+    service = Service(hub, plane, "replay " + args.replay[1] if args.replay else "live D455", link)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, service))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -316,9 +360,9 @@ def main():
 
     try:
         if args.replay:
-            run_replay(hub, service.on_frame, *args.replay)
+            run_replay(hub, service, *args.replay)
         else:
-            run_realsense(hub, service.on_frame, args.json)
+            run_realsense(hub, service, args.json)
     except KeyboardInterrupt:
         print("\nDung camera service.")
     finally:
