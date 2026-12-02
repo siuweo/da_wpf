@@ -700,7 +700,8 @@ namespace DUC_GUI.ViewModels
                 lines.AddRange(ToLines(rest, lines.Count));
 
                 EngineStatus = $"Đang gắp vật ID={det.Id}";
-                var result = await SendStaAndWaitAsync(lines, DriveFor(rest), false, true, token);
+                // CSP: IPC lập sẵn 1 quỹ đạo bám vật liên tục (PP chỉ chạy được từng đoạn rời, dừng ở cuối mỗi đoạn)
+                var result = await SendStaAndWaitAsync(lines, "CSP", false, true, token);
                 if (result is StaResult.Rejected or StaResult.Cancelled) return;
                 if (result == StaResult.Aborted) LogUi("Lần gắp này thất bại – robot giữ vị trí, chờ vật tiếp theo.");
             }
