@@ -150,10 +150,16 @@ py camera\calibrate_cam2robot.py check
    py camera\camera_service.py
    ```
    It should print `[ROBOT] cam2robot.json: ...` at startup and `[ROBOT] Da ket noi GUI` once a part is sent.
-2. **Hover, don't grab:** the service sends a fixed **Z = 130** (`SEND_Z_MM` in `robot_link.py`). In the GUI, turn the gripper GPIO off for PICK.
+2. **Hover, don't grab:** by default the service sends **Z = part top + 5 mm** (part top = `belt_z_mm` + measured height; `GRAB_DZ_MM` in `robot_link.py`, or `--grab-dz`). In the GUI, turn the gripper GPIO off for PICK. Check that the tool rides about 5 mm above every part, including parts of different heights. `--z 130` still sends a fixed Z instead.
 3. **Run the belt** with one part (or a block with a marker on top) and start the GUI program. The robot should meet the part and follow it.
 4. **Tune `trim_mm`:** if the tool is consistently ahead of or behind the part along the belt, restart with `--trim <mm>` (positive = further along the belt's travel direction). An error across the belt, or one that changes with speed or lane, is not a trim problem; check the belt speed shown in `GET /status` → `robot.belt_speed_mm_s`.
 5. **Angle:** if the tool angle is off by a constant, set `THETA_OFFSET_DEG` in `robot_link.py`.
+6. **Grab:** once hovering looks right, lower the grab point and turn the gripper GPIO back on:
+   ```
+   py camera\camera_service.py --trim <mm> --grab-dz -8
+   ```
+   `--grab-dz` is the grab Z relative to the part's top surface: negative = into the part (jaw fingers around the part), about −1 to −3 for a suction cup that should just compress. Lower it in small steps. The service never sends a Z lower than `belt_z_mm` + 2 mm (`GRAB_MIN_ABOVE_BELT_MM`); it prints `CANH BAO ... Z gap` (warning: grab Z) when it clamps.
+   Each send prints `Z <grab> (mat tren <top>)`; compare the top with the real part to check the camera height.
 
 The first part after startup has no measured belt speed yet, so the GUI uses its own Vx/Vy belt setting for it.
 

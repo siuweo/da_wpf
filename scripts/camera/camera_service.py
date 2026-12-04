@@ -25,6 +25,8 @@ Cach chay (tu thu muc du an):
     python camera/camera_service.py --replay rgb.mp4 depth_color.mp4   # phat lai video da ghi
     python camera/camera_service.py --host 0.0.0.0        # cho phep may khac trong mang xem
     python camera/camera_service.py --trim 10             # bu lech doc bang tai +10 mm khi gui cho robot
+    python camera/camera_service.py --grab-dz -8          # Z gap = mat tren vat - 8 mm (mac dinh +5: bay ngang)
+    python camera/camera_service.py --z 130               # Z co dinh 130 mm (bo qua chieu cao vat)
 
 Ctrl+C de dung.
 """
@@ -40,7 +42,7 @@ import cv2
 import numpy as np
 
 from object_isolation import ROOT, ObjectIsolator, mh
-from robot_link import GUI_HOST, GUI_PORT, TRIM_MM, RobotLink, now_ms
+from robot_link import GRAB_DZ_MM, GUI_HOST, GUI_PORT, SEND_Z_MM, TRIM_MM, RobotLink, now_ms
 
 # ====================== CAU HINH ======================
 WIDTH = 640                # anh mau; depth duoc align ve kich thuoc nay (ROI + mat phang tinh theo no)
@@ -339,6 +341,9 @@ def main():
     ap.add_argument("--cal", type=Path, default=CAL_FILE, help="ket qua hieu chinh camera -> robot")
     ap.add_argument("--gui", default=f"{GUI_HOST}:{GUI_PORT}", help="GUI nhan vat (HOST:PORT)")
     ap.add_argument("--trim", type=float, default=TRIM_MM, help="bu lech doc bang tai (mm, + = theo chieu chay)")
+    ap.add_argument("--grab-dz", type=float, default=GRAB_DZ_MM,
+                    help="Z gap so voi mat tren vat (mm): + = phia tren, - = an xuong vat")
+    ap.add_argument("--z", type=float, default=SEND_Z_MM, help="Z co dinh gui cho robot (bo qua chieu cao vat)")
     ap.add_argument("--no-robot", action="store_true", help="khong gui vat cho GUI")
     args = ap.parse_args()
 
@@ -350,7 +355,7 @@ def main():
         print(f"[ROBOT] CANH BAO: chua co {args.cal} - KHONG gui vat cho GUI. Chay calibrate_cam2robot.py fit truoc.")
     else:
         host, _, port = args.gui.rpartition(":")
-        link = RobotLink(args.cal, host or GUI_HOST, int(port), args.trim)
+        link = RobotLink(args.cal, host or GUI_HOST, int(port), args.trim, args.z, args.grab_dz)
     hub = FrameHub(CHANNELS)
     service = Service(hub, plane, "replay " + args.replay[1] if args.replay else "live D455", link)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, service))
