@@ -13,7 +13,9 @@ Goi tin (1 dong JSON):
     {"Device":"Camera","camera_detect_id":1,"track_id":7,"x":..,"y":..,"z":..,"theta":..,
      "vx":..,"vy":..,"age_ms":..,"h_mm":..,"len_mm":..,"wid_mm":..,"speed_mm_s":..}
   x, y      : tam vat (he robot, mm) tai thoi diem chup frame do, da cong TRIM_MM doc bang tai
-  z         : SEND_Z_MM (tam thoi co dinh, de thu bam theo vat) hoac belt_z_mm + h
+  z         : Z gap = belt_z_mm + h + GRAB_DZ_MM (khong thap hon belt_z_mm + GRAB_MIN_ABOVE_BELT_MM),
+              hoac SEND_Z_MM neu dat (Z co dinh)
+  z_top     : Z mat tren vat = belt_z_mm + h (de doi chieu)
   theta     : goc canh dai cua vat trong he robot (do, (-90, 90]) + THETA_OFFSET_DEG
   vx, vy    : van toc bang tai (mm/s, he robot) do tu cac vat da di qua. Chua do duoc -> khong gui,
               GUI dung Vx/Vy bang tai trong cai dat
@@ -33,7 +35,9 @@ import numpy as np
 # ====================== CAU HINH ======================
 GUI_HOST, GUI_PORT = "127.0.0.1", 7500
 DETECT_ID = 1               # camera_detect_id: loai vat (GUI chon nhanh IF theo so nay). Tam thoi co dinh
-SEND_Z_MM = 130.0           # Z gui cho robot (mm). None = belt_z_mm + chieu cao vat (mat tren)
+SEND_Z_MM = None            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
+GRAB_DZ_MM = 5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
+GRAB_MIN_ABOVE_BELT_MM = 2.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
 TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
 THETA_OFFSET_DEG = 0.0      # goc kep = goc canh dai vat + muc nay
 MIN_INSIDE_FRAMES = 5       # vat phai nam tron trong ROI >= bay nhieu frame moi gui
@@ -117,7 +121,8 @@ class GuiSender:
 class RobotLink:
     """Goi update() moi frame (luong camera). status() an toan goi tu luong khac."""
 
-    def __init__(self, cal_path, host=GUI_HOST, port=GUI_PORT, trim_mm=TRIM_MM, send_z=SEND_Z_MM):
+    def __init__(self, cal_path, host=GUI_HOST, port=GUI_PORT, trim_mm=TRIM_MM, send_z=SEND_Z_MM,
+                 grab_dz=GRAB_DZ_MM):
         cal = json.loads(Path(cal_path).read_text(encoding="utf-8"))
         T = np.array(cal["T_cam_to_robot"], dtype=np.float64)
         self.R, self.t = T[:3, :3], T[:3, 3]
@@ -125,7 +130,7 @@ class RobotLink:
         self.dir = d / np.linalg.norm(d)                 # chieu bang tai chay (XY robot, don vi)
         self.belt_z = float(cal["belt_z_mm"])
         self.cal_intr = cal.get("intrinsics")
-        self.trim, self.send_z = float(trim_mm), send_z
+        self.trim, self.send_z, self.grab_dz = float(trim_mm), send_z, float(grab_dz)
         self.intr = None
         self.speed = None                                # mm/s doc theo self.dir
         self._st = {}                                    # Track -> trang thai
@@ -134,7 +139,7 @@ class RobotLink:
         self.sender = GuiSender(host, port)
         print(f"[ROBOT] {Path(cal_path).name}: RMS {cal.get('rms_mm', '?')} mm ({cal.get('time', '?')}), "
               f"bang tai ({self.dir[0]:+.3f}, {self.dir[1]:+.3f}), Z bang tai {self.belt_z:.1f} mm | "
-              f"gui Z = {'%.1f (co dinh)' % send_z if send_z is not None else 'mat tren vat'}, "
+              f"gui Z = {'%.1f (co dinh)' % send_z if send_z is not None else 'mat tren vat %+.1f mm' % self.grab_dz}, "
               f"trim {self.trim:+.1f} mm -> GUI {host}:{port}")
 
     # ------------------------------------------------------------------ hinh hoc
@@ -222,9 +227,16 @@ class RobotLink:
             self.speed = k if self.speed is None else self.speed + SPEED_ALPHA * (k - self.speed)
         snap = st["snap"]
         xy = snap["xy"] + self.trim * self.dir
-        z = self.send_z if self.send_z is not None else self.belt_z + snap["h"]
+        z_top = self.belt_z + snap["h"]
+        z_floor = self.belt_z + GRAB_MIN_ABOVE_BELT_MM
+        z = self.send_z if self.send_z is not None else z_top + self.grab_dz
+        if z < z_floor:
+            print(f"[ROBOT] CANH BAO vat #{tid}: Z gap {z:.1f} thap hon bang tai + {GRAB_MIN_ABOVE_BELT_MM:.0f} mm"
+                  f" -> dung {z_floor:.1f} (cao vat {snap['h']:.1f} mm)")
+            z = z_floor
         msg = {"Device": "Camera", "camera_detect_id": DETECT_ID, "track_id": tid,
                "x": round(float(xy[0]), 2), "y": round(float(xy[1]), 2), "z": round(float(z), 2),
+               "z_top": round(float(z_top), 2),
                "theta": round(float(_wrap90(snap["theta"] + THETA_OFFSET_DEG)), 2),
                "h_mm": round(snap["h"], 1), "len_mm": round(snap["len"], 1), "wid_mm": round(snap["wid"], 1)}
         if self.speed is not None:
@@ -232,7 +244,7 @@ class RobotLink:
             msg.update(vx=round(float(v[0]), 2), vy=round(float(v[1]), 2), speed_mm_s=round(self.speed, 1))
         self.sender.send(msg, snap["t_ms"])
         speed = f"{self.speed:.1f} mm/s" if self.speed is not None else "chua do (GUI dung cai dat)"
-        print(f"[ROBOT] Gui vat #{tid}: X {msg['x']:.1f} Y {msg['y']:.1f} Z {msg['z']:.1f} "
+        print(f"[ROBOT] Gui vat #{tid}: X {msg['x']:.1f} Y {msg['y']:.1f} Z {msg['z']:.1f} (mat tren {z_top:.1f}) "
               f"goc {msg['theta']:+.1f} | cao {snap['h']:.1f} mm, {snap['len']:.0f}x{snap['wid']:.0f} mm"
               f" | bang tai {speed}")
         with self._lock:
@@ -243,4 +255,5 @@ class RobotLink:
             last = self._last
         return {"enabled": True, "gui_connected": self.sender.connected, "sent": self.sender.sent,
                 "belt_speed_mm_s": None if self.speed is None else round(self.speed, 1),
-                "trim_mm": self.trim, "send_z": self.send_z, "last": last}
+                "trim_mm": self.trim, "send_z": self.send_z, "grab_dz_mm": self.grab_dz,
+                "belt_z_mm": self.belt_z, "last": last}
