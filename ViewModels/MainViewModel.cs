@@ -1035,11 +1035,12 @@ namespace DUC_GUI.ViewModels
             }
         }
 
-        /// <summary>Đặt vị trí từng khâu theo bảng DH và giá trị khớp hiện tại.</summary>
         private void UpdateRobotPose()
         {
-            var frames = DhKinematics.Frames(RobotParameters.DhTable, [J1, J2, J3, J4]);
-            LinkTransforms = RobotParameters.Links.Select(l => frames[l.Frame]).ToArray();
+            var frames = DhKinematics.Frames(RobotParameters.DhTable,
+                                             [J1, J2, J3 + RobotParameters.Z_PER_Q4_DEG * J4, -J4]);
+            var lift   = Matrix4x4.CreateTranslation(0f, 0f, (float)RobotParameters.ViewBaseLift);
+            LinkTransforms = RobotParameters.Links.Select(l => frames[l.Frame] * lift).ToArray();
         }
     }
 }

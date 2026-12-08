@@ -16,7 +16,9 @@ Goi tin (1 dong JSON):
   z         : Z gap = belt_z_mm + h + GRAB_DZ_MM (khong thap hon belt_z_mm + GRAB_MIN_ABOVE_BELT_MM),
               hoac SEND_Z_MM neu dat (Z co dinh)
   z_top     : Z mat tren vat = belt_z_mm + h (de doi chieu)
-  theta     : goc canh dai cua vat trong he robot (do, (-90, 90]) + THETA_OFFSET_DEG
+  theta     : goc 1 canh cua vat trong he robot + THETA_OFFSET_DEG, dua ve (-45, 45] (do).
+              Vat vuong (khoi lap phuong): 2 canh vuong goc deu kep duoc -> chon canh gan theta = 0
+              nhat, dung cu xoay toi da 45 do; canh "dai" do minAreaRect chon theo nhieu nen khong dung
   vx, vy    : van toc bang tai (mm/s, he robot) do tu cac vat da di qua. Chua do duoc -> khong gui,
               GUI dung Vx/Vy bang tai trong cai dat
   age_ms    : tu luc chup frame toi luc gui (GUI cong them do tre cua no)
@@ -237,7 +239,8 @@ class RobotLink:
         msg = {"Device": "Camera", "camera_detect_id": DETECT_ID, "track_id": tid,
                "x": round(float(xy[0]), 2), "y": round(float(xy[1]), 2), "z": round(float(z), 2),
                "z_top": round(float(z_top), 2),
-               "theta": round(float(_wrap90(snap["theta"] + THETA_OFFSET_DEG)), 2),
+               # (-45, 45]: vat vuong doi xung 90 do -> canh nao gan theta = 0 hon thi kep canh do
+               "theta": round(float(45.0 - (45.0 - (snap["theta"] + THETA_OFFSET_DEG)) % 90.0), 2),
                "h_mm": round(snap["h"], 1), "len_mm": round(snap["len"], 1), "wid_mm": round(snap["wid"], 1)}
         if self.speed is not None:
             v = self.speed * self.dir

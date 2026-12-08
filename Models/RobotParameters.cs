@@ -24,13 +24,19 @@ namespace DUC_GUI.Models
         public const double A2 = 175.0;        // cánh tay 2
         public const double D1 = 190.0;        // đế -> khớp 1
         public const double D2 = 76.33;        // lệch cao khớp 1 -> khớp 2
-        public const double D3 = 99.83;        // offset trục Z (khâu 3)
-        public const double D4 = 0.0;          // khâu 4 (dụng cụ) - cập nhật khi có bản vẽ
+        public const double D3 = 84.83;        // offset trục Z (khâu 3) - theo D-H_param.txt (STL_exported.zip)
+        public const double D4 = 125.8;        // khâu 4 (dụng cụ) - theo D-H_param.txt (STL_exported.zip)
 
-        // Theo DH, q3 = 0 <=> Z = D1 + D2 - D3 = 166.5 mm nhưng Z thực tế là 150 mm.
-        // IPC đã xử lý offset này: MỌI toạ độ trên GUI và trong gói tin đều là Z THỰC TẾ.
+        // Bảng DH ở đây CHỈ dùng để vẽ 3D. Z trên GUI và trong gói tin là Z THỰC TẾ do IPC tính
+        // (q3 = 0 <=> Z = 150 mm, xem Z_AT_Q3_ZERO bên IPC), không suy ra từ D3/D4 này.
         public const double Z_OFF = 16.5;
         public const double Z_MAX = 150.0;
+
+        // Vít me - then: xoay q4 làm trục Z dịch theo bước vít (giống Z_PER_Q4_DEG bên IPC).
+        // Hành trình xuống thực của trục = q3 + Z_PER_Q4_DEG * q4 [mm] -> dùng để vẽ trục đúng độ cao.
+        public const double Z_PER_Q4_DEG = -15.0 / 360.0;
+        // Nâng cả robot trong khung 3D lên (mm)
+        public const double ViewBaseLift = 50.0;
 
         /// <summary>
         /// Bảng DH dùng để dựng mô hình 3D (q1, q2, q4: độ; q3: mm).
@@ -44,17 +50,12 @@ namespace DUC_GUI.Models
             new(DhJointType.Revolute,  0, D4, 0,  0),     // khớp 4
         ];
 
-        /// <summary>
-        /// Các khâu 3D và màu sơn theo bảng màu RAL công nghiệp.
-        /// Khâu 3 (trục vít-me/spline) vừa tịnh tiến vừa xoay theo q4 nên gắn vào hệ 4.
-        /// Link4.STL (dụng cụ) chưa có - khi thêm file vào Resources/Models3D sẽ tự hiển thị.
-        /// </summary>
         public static readonly LinkVisual[] Links =
         [
             new("Link0", 0, "RAL 7016 Anthracite grey", "#383E42"),
             new("Link1", 1, "RAL 2004 Pure orange",     "#F44611"),
             new("Link2", 2, "RAL 1021 Colza yellow",    "#EEC900"),
-            new("Link3", 4, "RAL 9006 White aluminium", "#A5A5A5"),
+            new("Link3", 3, "RAL 9006 White aluminium", "#A5A5A5"),
             new("Link4", 4, "RAL 3020 Traffic red",     "#CC0605"),
         ];
         public const string ViewportBackground = "#E9EDF1";
