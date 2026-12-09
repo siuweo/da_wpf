@@ -26,13 +26,9 @@ namespace DUC_GUI.Models
         public const double D2 = 76.33;        // lệch cao khớp 1 -> khớp 2
         public const double D3 = 84.83;        // offset trục Z (khâu 3) - theo D-H_param.txt (STL_exported.zip)
         public const double D4 = 125.8;        // khâu 4 (dụng cụ) - theo D-H_param.txt (STL_exported.zip)
-
-        // Bảng DH ở đây CHỈ dùng để vẽ 3D. Z trên GUI và trong gói tin là Z THỰC TẾ do IPC tính
-        // (q3 = 0 <=> Z = 150 mm, xem Z_AT_Q3_ZERO bên IPC), không suy ra từ D3/D4 này.
         public const double Z_OFF = 16.5;
-        public const double Z_MAX = 150.0;
+        public const double Z_MAX = D1 + D2 - D3 - Z_OFF - D4;   // 39.2 mm: trục lên hết
 
-        // Vít me - then: xoay q4 làm trục Z dịch theo bước vít (giống Z_PER_Q4_DEG bên IPC).
         // Hành trình xuống thực của trục = q3 + Z_PER_Q4_DEG * q4 [mm] -> dùng để vẽ trục đúng độ cao.
         public const double Z_PER_Q4_DEG = -15.0 / 360.0;
         // Nâng cả robot trong khung 3D lên (mm)
