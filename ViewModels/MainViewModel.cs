@@ -228,7 +228,7 @@ namespace DUC_GUI.ViewModels
         // ===================================================================================
         public string InputX     { get; set; } = "400";
         public string InputY     { get; set; } = "0";
-        public string InputZ     { get; set; } = "150";
+        public string InputZ     { get; set; } = "39.2";
         public string InputTheta { get; set; } = "0";
         public string InputTime  { get; set; } = "1000";
         public string InputSpeed { get; set; } = RobotParameters.LineSpeed.ToString(Inv);   // Line, mm/s
@@ -259,7 +259,7 @@ namespace DUC_GUI.ViewModels
         private string _inputIfConditionId = "1";
         public string InputIfConditionId { get => _inputIfConditionId; set => Set(ref _inputIfConditionId, value); }
 
-        private string _inputCameraJson = "{\"camera_detect_id\":1,\"x\":150,\"y\":-250,\"z\":40,\"theta\":20}";
+        private string _inputCameraJson = "{\"camera_detect_id\":1,\"x\":150,\"y\":-250,\"z\":-60,\"theta\":20}";
         public string InputCameraJson { get => _inputCameraJson; set => Set(ref _inputCameraJson, value); }
 
         // Cài đặt bám & gắp vật trên băng tải
@@ -1038,7 +1038,7 @@ namespace DUC_GUI.ViewModels
         private void UpdateRobotPose()
         {
             var frames = DhKinematics.Frames(RobotParameters.DhTable,
-                                             [J1, J2, J3 + RobotParameters.Z_PER_Q4_DEG * J4, -J4]);
+                                             [J1, J2, RobotParameters.Z_OFF + J3 + RobotParameters.Z_PER_Q4_DEG * J4, -J4]);
             var lift   = Matrix4x4.CreateTranslation(0f, 0f, (float)RobotParameters.ViewBaseLift);
             LinkTransforms = RobotParameters.Links.Select(l => frames[l.Frame] * lift).ToArray();
         }

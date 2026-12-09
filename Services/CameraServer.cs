@@ -24,7 +24,7 @@ namespace DUC_GUI.Services
     /// Cổng mở suốt thời gian chạy; việc có dùng kết quả hay không do engine chương trình quyết định
     /// (chỉ nhận khi robot đang chờ vật tiếp theo).
     /// Định dạng chấp nhận:
-    ///   {"camera_detect_id":1,"x":150.5,"y":-200,"z":40,"theta":30}
+    ///   {"camera_detect_id":1,"x":150.5,"y":-200,"z":-60,"theta":30}
     ///   {"Device":"Camera","ID":1,"x":...,"y":...,"z":...,"theta":...}
     ///   (tuỳ chọn) "vx","vy" [mm/s], "age_ms" [ms]
     /// </summary>
