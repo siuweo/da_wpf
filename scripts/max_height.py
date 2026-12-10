@@ -35,7 +35,7 @@ import numpy as np
 DEPTH_MIN_M = 0.1          # Phai giong script ghi
 DEPTH_MAX_M = 0.5          # Phai giong script ghi
 DEPTH_SCALE = 0.001        # m / don vi Z16 (xem dong "Depth scale" khi ghi), cho PNG 16-bit
-ROI = (251, 45, 380, 392)  # Vung xet (x1, y1, x2, y2), tinh ca bien. None = ca frame
+ROI = (135, 289, 506, 408)  # Vung xet (x1, y1, x2, y2), tinh ca bien. None = ca frame
 HFOV_DEG = 90.0            # FOV ngang camera RGB D455 (depth da align theo RGB), xap xi
 TRIGGER_LINE = 450
 PLANE_FILE = Path("plane.json")
