@@ -37,7 +37,7 @@ import numpy as np
 # ====================== CAU HINH ======================
 GUI_HOST, GUI_PORT = "127.0.0.1", 7500
 DETECT_ID = 1               # camera_detect_id: loai vat (GUI chon nhanh IF theo so nay). Tam thoi co dinh
-SEND_Z_MM = None            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
+SEND_Z_MM = -13.9            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
 GRAB_DZ_MM = 5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
 GRAB_MIN_ABOVE_BELT_MM = 2.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
 TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
@@ -240,7 +240,7 @@ class RobotLink:
                "x": round(float(xy[0]), 2), "y": round(float(xy[1]), 2), "z": round(float(z), 2),
                "z_top": round(float(z_top), 2),
                # (-45, 45]: vat vuong doi xung 90 do -> canh nao gan theta = 0 hon thi kep canh do
-               "theta": round(float(45.0 - (45.0 - (snap["theta"] + THETA_OFFSET_DEG)) % 90.0), 2),
+               "theta": -round(float(45.0 - (45.0 - (snap["theta"] + THETA_OFFSET_DEG)) % 90.0), 2),
                "h_mm": round(snap["h"], 1), "len_mm": round(snap["len"], 1), "wid_mm": round(snap["wid"], 1)}
         if self.speed is not None:
             v = self.speed * self.dir
