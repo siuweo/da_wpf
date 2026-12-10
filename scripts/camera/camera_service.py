@@ -343,7 +343,7 @@ def main():
     ap.add_argument("--trim", type=float, default=TRIM_MM, help="bu lech doc bang tai (mm, + = theo chieu chay)")
     ap.add_argument("--grab-dz", type=float, default=GRAB_DZ_MM,
                     help="Z gap so voi mat tren vat (mm): + = phia tren, - = an xuong vat")
-    ap.add_argument("--z", type=float, default=SEND_Z_MM, help="Z co dinh gui cho robot (bo qua chieu cao vat)")
+    ap.add_argument("--z", type=float, default=SEND_Z_MM, help="Z co dinh gui cho robot (mm, <= 39.2; bo qua chieu cao vat)")
     ap.add_argument("--no-robot", action="store_true", help="khong gui vat cho GUI")
     args = ap.parse_args()
 
