@@ -14,7 +14,7 @@ Goi tin (1 dong JSON):
      "vx":..,"vy":..,"age_ms":..,"h_mm":..,"len_mm":..,"wid_mm":..,"speed_mm_s":..}
   x, y      : tam vat (he robot, mm) tai thoi diem chup frame do, da cong TRIM_MM doc bang tai
   z         : Z gap = belt_z_mm + h + GRAB_DZ_MM (khong thap hon belt_z_mm + GRAB_MIN_ABOVE_BELT_MM),
-              hoac SEND_Z_MM neu dat (Z co dinh)
+              hoac SEND_Z_MM neu dat (Z co dinh); luon <= Z_MAX_MM (39.2)
   z_top     : Z mat tren vat = belt_z_mm + h (de doi chieu)
   theta     : goc 1 canh cua vat trong he robot + THETA_OFFSET_DEG, dua ve (-45, 45] (do).
               Vat vuong (khoi lap phuong): 2 canh vuong goc deu kep duoc -> chon canh gan theta = 0
@@ -37,9 +37,11 @@ import numpy as np
 # ====================== CAU HINH ======================
 GUI_HOST, GUI_PORT = "127.0.0.1", 7500
 DETECT_ID = 1               # camera_detect_id: loai vat (GUI chon nhanh IF theo so nay). Tam thoi co dinh
-SEND_Z_MM = -13.9            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
+SEND_Z_MM = -13.9           # Z co dinh (mm, trong [-110.8, 39.2]), bo qua chieu cao vat. None = Z theo chieu cao vat:
+                            # belt_z_mm + h + GRAB_DZ_MM
 GRAB_DZ_MM = 5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
 GRAB_MIN_ABOVE_BELT_MM = 2.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
+Z_MAX_MM = 39.2             # Z cao nhat robot toi duoc (truc len het, = Z_HOME ben IPC). Z > muc nay -> IPC bao loi PICK
 TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
 THETA_OFFSET_DEG = 0.0      # goc kep = goc canh dai vat + muc nay
 MIN_INSIDE_FRAMES = 5       # vat phai nam tron trong ROI >= bay nhieu frame moi gui
@@ -236,6 +238,10 @@ class RobotLink:
             print(f"[ROBOT] CANH BAO vat #{tid}: Z gap {z:.1f} thap hon bang tai + {GRAB_MIN_ABOVE_BELT_MM:.0f} mm"
                   f" -> dung {z_floor:.1f} (cao vat {snap['h']:.1f} mm)")
             z = z_floor
+        if z > Z_MAX_MM:
+            print(f"[ROBOT] CANH BAO vat #{tid}: Z gap {z:.1f} cao hon Z max {Z_MAX_MM:.1f} mm -> dung {Z_MAX_MM:.1f}"
+                  f" (cao vat {snap['h']:.1f} mm)")
+            z = Z_MAX_MM
         msg = {"Device": "Camera", "camera_detect_id": DETECT_ID, "track_id": tid,
                "x": round(float(xy[0]), 2), "y": round(float(xy[1]), 2), "z": round(float(z), 2),
                "z_top": round(float(z_top), 2),
