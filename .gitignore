@@ -10,3 +10,4 @@ obj/
 
 # Dữ liệu phản hồi sinh ra khi chạy (TelemetryCsvLogger)
 Log/*.csv
+Log/*.txt
