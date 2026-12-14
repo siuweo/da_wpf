@@ -372,7 +372,41 @@ namespace DUC_GUI.ViewModels
                 CameraStatus = n > 0 ? $"Camera: {n} kết nối" : "Camera: chưa có kết nối");
         }
 
-        private void Log(string line) => LogLine?.Invoke(line);
+        // Mọi dòng của cửa sổ Console (IPC, Camera, GUI) cũng được ghi ra Log/console_yyyyMMdd_HHmmss.txt
+        // (1 file / lần mở GUI, mỗi dòng thêm giờ có ms). Cửa sổ Console chỉ giữ phần cuối, file giữ hết.
+        private readonly object _consoleFileLock = new();
+        private StreamWriter?   _consoleFile;
+        private bool            _consoleFileFailed;
+
+        private void Log(string line)
+        {
+            lock (_consoleFileLock)
+            {
+                try
+                {
+                    if (_consoleFile == null && !_consoleFileFailed)
+                    {
+                        string dir = TelemetryCsvLogger.LogDirectory();
+                        Directory.CreateDirectory(dir);
+                        _consoleFile = new StreamWriter(Path.Combine(dir, $"console_{DateTime.Now:yyyyMMdd_HHmmss}.txt"),
+                                                        false, new UTF8Encoding(true)) { AutoFlush = true };
+                    }
+                    if (_consoleFile != null)
+                    {
+                        string text = line.EndsWith('\n') ? line : line + "\r\n";
+                        _consoleFile.Write($"{DateTime.Now:HH:mm:ss.fff} {text}");
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _consoleFileFailed = true;   // không ghi được file thì chỉ hiện trên cửa sổ, không thử lại
+                    _consoleFile?.Dispose();
+                    _consoleFile = null;
+                    LogLine?.Invoke($"[{DateTime.Now:HH:mm:ss}] [GUI] Không ghi được file console log: {ex.Message}\r\n");
+                }
+            }
+            LogLine?.Invoke(line);
+        }
         private void LogUi(string text) => Log($"[{DateTime.Now:HH:mm:ss}] [GUI] {text}\r\n");
 
         // ===================================================================================
