@@ -92,8 +92,9 @@ namespace DUC_GUI.Services
             return h.ToString();
         }
 
-        /// <summary>Khi chạy Debug: ghi vào thư mục Log của project (giống bản cũ); Release: cạnh file exe.</summary>
-        private static string LogDirectory()
+        /// <summary>Khi chạy Debug: ghi vào thư mục Log của project (giống bản cũ); Release: cạnh file exe.
+        /// Dùng chung cho file console_*.txt (MainViewModel.Log).</summary>
+        public static string LogDirectory()
         {
             string baseDir = AppContext.BaseDirectory;
 #if DEBUG
