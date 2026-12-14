@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
@@ -27,6 +28,16 @@ namespace DUC_GUI.Services
         private readonly object          _stateLock = new();
         private readonly ConcurrentDictionary<string, TaskCompletionSource<IpcAck>> _pendingAcks = new();
 
+        // Đo trễ mạng GUI <-> IPC (TIME_SYNC.md mục 1.2): gửi PNG mỗi 50 gói FB (~1 s), đo thời gian khứ hồi
+        // tới ACK PNG, cứ 10 mẫu in 1 dòng [RTT] min/tb/max. Chỉ chạy trên luồng nhận (Dispatch).
+        private const int     PingEveryFb   = 50;
+        private const int     PingReportN   = 10;
+        private const double  PingTimeoutMs = 2000.0;
+        private int           _fbCount;
+        private long          _pingTicks;           // 0 = không có PNG đang chờ
+        private readonly List<double> _rtts = new();
+        private double        _rttMaxAll;
+
         public bool IsConnected => _stream != null && _client?.Connected == true;
 
         public async Task<bool> ConnectAsync(string host, int port, int timeoutMs = 2000)
@@ -47,6 +58,7 @@ namespace DUC_GUI.Services
 
             _client = client;
             _stream = client.GetStream();
+            _fbCount = 0; _pingTicks = 0; _rtts.Clear(); _rttMaxAll = 0;
             _cts    = new CancellationTokenSource();
             _ = Task.Run(() => ReceiveLoopAsync(_stream, _cts.Token));
             Log($"[TCP] Đã kết nối IPC {host}:{port}");
@@ -86,7 +98,7 @@ namespace DUC_GUI.Services
             try
             {
                 await stream.WriteAsync(data).ConfigureAwait(false);
-                Log($"[TX] {json}");
+                if (!json.Contains("\"PNG\"")) Log($"[TX] {json}");   // PNG đo RTT 1 Hz: không in từng gói
                 return true;
             }
             catch (Exception ex)
@@ -160,6 +172,18 @@ namespace DUC_GUI.Services
                     case "FB":
                         var fb = doc.RootElement.Deserialize<Telemetry>();
                         if (fb != null) TelemetryReceived?.Invoke(fb);
+                        if (++_fbCount >= PingEveryFb)
+                        {
+                            _fbCount = 0;
+                            double waitMs = (Stopwatch.GetTimestamp() - _pingTicks) * 1000.0 / Stopwatch.Frequency;
+                            if (_pingTicks != 0 && waitMs > PingTimeoutMs)
+                                Log($"[RTT] PNG không có ACK sau {waitMs:0} ms - gửi lại");
+                            if (_pingTicks == 0 || waitMs > PingTimeoutMs)
+                            {
+                                _pingTicks = Stopwatch.GetTimestamp();
+                                _ = SendLineAsync("{\"Cmd\":\"PNG\"}");
+                            }
+                        }
                         break;
                     case "LOG":
                         string msg = doc.RootElement.GetProperty("M").GetString() ?? "";
@@ -168,6 +192,20 @@ namespace DUC_GUI.Services
                     case "ACK":
                         var ack = doc.RootElement.Deserialize<IpcAck>();
                         if (ack == null) break;
+                        if (ack.Cmd == "PNG" && _pingTicks != 0)
+                        {
+                            double rtt = (Stopwatch.GetTimestamp() - _pingTicks) * 1000.0 / Stopwatch.Frequency;
+                            _pingTicks = 0;
+                            _rtts.Add(rtt);
+                            _rttMaxAll = Math.Max(_rttMaxAll, rtt);
+                            if (_rtts.Count >= PingReportN)
+                            {
+                                Log($"[RTT] GUI<->IPC {_rtts.Count} mẫu: min {_rtts.Min():0.00} / tb {_rtts.Average():0.00} / " +
+                                    $"max {_rtts.Max():0.00} ms (max từ lúc nối {_rttMaxAll:0.00} ms, 1 chiều ~ RTT/2)");
+                                _rtts.Clear();
+                            }
+                            break;
+                        }
                         Log($"[ACK] {ack.Cmd} {(ack.Ok ? "OK" : "LỖI")} {ack.Msg}");
                         if (_pendingAcks.TryRemove(ack.Cmd, out var tcs)) tcs.TrySetResult(ack);
                         AckReceived?.Invoke(ack);
