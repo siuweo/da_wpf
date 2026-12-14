@@ -268,6 +268,9 @@ def run_realsense(hub, service, json_path):
         sensor = dev.first_depth_sensor()
         sensor.set_option(rs.option.enable_auto_exposure, 0)
         sensor.set_option(rs.option.exposure, float(DEPTH_EXPOSURE_US))
+    for s in dev.query_sensors():   # timestamp frame theo dong ho may (TIME_SYNC.md muc 1.3)
+        if s.supports(rs.option.global_time_enabled):
+            s.set_option(rs.option.global_time_enabled, 1)
 
     pipeline = rs.pipeline()
     config = rs.config()
@@ -284,6 +287,7 @@ def run_realsense(hub, service, json_path):
         sl = mh.roi_slices((HEIGHT, WIDTH))
         print(f"D455 S/N {serial}: RGB {WIDTH}x{HEIGHT}@{FPS}, depth {dw}x{dh}@{dfps} -> align ve RGB,"
               f" depth scale {depth_scale} m, ROI {mh.ROI}")
+        lat_ms = []   # tre camera = luc nhan frame - luc chup, in moi 300 frame (TIME_SYNC.md muc 1.3)
         while hub.running:
             frames = align.process(pipeline.wait_for_frames(timeout_ms=5000))
             color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
@@ -295,7 +299,16 @@ def run_realsense(hub, service, json_path):
             z_roi = z16_roi.astype(np.float32) * to_mm
             z_roi[z16_roi == 0] = np.nan
             depth_bgr = depth_to_colormap(z16.astype(np.float32) * depth_scale) if hub.has_clients else None
-            service.on_frame(color, depth_bgr, z_roi, capture_time_ms(rs, color_frame))
+            t_cap = capture_time_ms(rs, color_frame)
+            lat_ms.append(now_ms() - t_cap)
+            if len(lat_ms) == 1 or len(lat_ms) >= 300:
+                dom = color_frame.get_frame_timestamp_domain()
+                note = "" if dom == rs.timestamp_domain.global_time else \
+                    " -> KHONG phai global_time: dung luc NHAN frame, Age thieu tre pipeline"
+                print(f"[TIME] timestamp {dom}{note} | tre chup->xu ly {len(lat_ms)} frame: min {min(lat_ms):.1f} /"
+                      f" tb {sum(lat_ms) / len(lat_ms):.1f} / max {max(lat_ms):.1f} ms")
+                lat_ms = []
+            service.on_frame(color, depth_bgr, z_roi, t_cap)
     finally:
         pipeline.stop()
 
