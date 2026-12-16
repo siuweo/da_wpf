@@ -41,8 +41,8 @@ import numpy as np
 # ====================== CAU HINH ======================
 GUI_HOST, GUI_PORT = "127.0.0.1", 7500
 DETECT_ID = 1               # camera_detect_id: loai vat (GUI chon nhanh IF theo so nay). Tam thoi co dinh
-SEND_Z_MM = None            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
-GRAB_DZ_MM = -5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
+SEND_Z_MM = 25.0            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
+GRAB_DZ_MM = 5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
 GRAB_MIN_ABOVE_BELT_MM = 5.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
 TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
 THETA_OFFSET_DEG = 0.0      # goc kep = goc canh dai vat + muc nay
@@ -53,6 +53,7 @@ SPEED_MAX_MM_S = 1000.0     # van toc do duoc ngoai [0, muc nay] -> bo
 HIST_LEN = 90               # so frame giu lai moi vat de do van toc
 MAX_SEND_AGE_MS = 2000.0    # goi cho gui qua lau (mat ket noi GUI) -> bo
 INTR_TOL = 0.005            # intrinsics lech > 0.5 % so voi luc hieu chinh -> canh bao
+PICK_LOG = Path(__file__).resolve().parent.parent / "pick_log.csv"   # 1 dong / vat gui di (debug truot Y)
 # ======================================================
 
 
@@ -266,11 +267,27 @@ class RobotLink:
             msg.update(vx=round(float(v[0]), 2), vy=round(float(v[1]), 2), speed_mm_s=round(self.speed, 1))
         self.sender.send(msg, snap["t_ms"])
         speed = f"{self.speed:.1f} mm/s" if self.speed is not None else "chua do (GUI dung cai dat)"
+        own = f"{k:.1f}" if k is not None else "-"
         print(f"[ROBOT] Gui vat #{tid}: X {msg['x']:.1f} Y {msg['y']:.1f} Z {msg['z']:.1f} (mat tren {z_top:.1f}) "
               f"goc {msg['theta']:+.1f} | cao {snap['h']:.1f} mm, {snap['len']:.0f}x{snap['wid']:.0f} mm"
-              f" | bang tai {speed}")
+              f" | bang tai {speed} (vat nay {own} mm/s, {len(st['hist'])} frame)")
+        self._log_pick(tid, msg, k, len(st["hist"]), snap["t_ms"])
         with self._lock:
             self._last = dict(msg)
+
+    def _log_pick(self, tid, msg, k_own, n_frames, t_capture_ms):
+        """1 dong / vat vao PICK_LOG (debug truot Y): so sanh van toc vat nay voi van toc da gui."""
+        try:
+            new = not PICK_LOG.exists()
+            with PICK_LOG.open("a", encoding="utf-8") as f:
+                if new:
+                    f.write("time,track_id,x,y,z,theta,speed_sent_mm_s,speed_part_mm_s,frames,send_delay_ms\n")
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')},{tid},{msg['x']},{msg['y']},{msg['z']},{msg['theta']},"
+                        f"{'' if self.speed is None else round(self.speed, 2)},"
+                        f"{'' if k_own is None else round(k_own, 2)},{n_frames},"
+                        f"{round(now_ms() - t_capture_ms, 1)}\n")
+        except OSError as exc:
+            print(f"[ROBOT] Khong ghi duoc {PICK_LOG.name}: {exc}")
 
     def status(self):
         with self._lock:

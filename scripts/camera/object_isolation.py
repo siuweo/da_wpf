@@ -32,12 +32,75 @@ CALIB_FRAMES = 30          # so frame gom khi hieu chinh (giong live_max_height.
 HEIGHT_VIS_SCALE = 2       # phong to ban do chieu cao (ROI nho) cho de nhin tren GUI
 PASSED_KEEP = 20           # so vat da di qua giu lai trong /status
 
+# ---- Lam gon hinh chu nhat bang mau (color masking) ----
+# Depth quyet dinh CO vat va vat o DAU; mau quyet dinh VIEN vat. Mask depth gom ca bong stereo / canh depth
+# -> hinh chu nhat to hon vat that. Trong 1 cua so nho quanh mask depth, pixel nao KHAC mau bang tai = vat.
+# Mau bang tai (Lab a,b) tu hoc tu cac pixel ma depth bao la mat bang tai -> khong can hieu chinh them,
+# tu bam theo anh sang. Khong dat duoc dieu kien -> giu hinh chu nhat depth (mask_src = "depth").
+COLOR_REFINE = True        # False = chi dung depth nhu cu
+COLOR_MARGIN_PX = 6        # cua so tim = mask depth no rong bay nhieu pixel
+COLOR_SIGMA = 5.0          # khac mau bang tai > bay nhieu do lech chuan (Mahalanobis tren a,b) -> vat
+COLOR_MIN_DAB = 8.0        # ... VA cach mau bang tai >= bay nhieu don vi Lab (chong nhieu khi bang tai rat deu mau)
+COLOR_COV_FLOOR = 1.0      # cong vao hiep phuong sai (don vi Lab^2) de nguong khong qua sat
+COLOR_MODEL_ALPHA = 0.05   # toc do bam mau bang tai (EMA moi frame)
+COLOR_MIN_SAMPLES = 500    # can it nhat bay nhieu pixel mat bang tai de cap nhat mau
+GLARE_L = 200              # pixel sang (L 0..255) ...
+GLARE_CHROMA = 10.0        # ... va gan trang/xam (do bao hoa Lab < muc nay) = loe sang tren bang tai PVC
+COLOR_MIN_FRAC = 0.5       # mask mau phai >= ti le nay cua phan "cao" (depth) cua vat, neu khong -> dung depth
+COLOR_MAX_GROW = 1.3       # mask mau khong duoc lon hon mask depth qua ti le nay (lan sang bang tai) -> dung depth
+
 
 def _long_side(w, h, a):
     """Hinh chu nhat OpenCV (w, h, goc) -> (dai, rong, goc canh dai trong (-90, 90])."""
     if w < h:
         w, h, a = h, w, a + 90.0
     return w, h, (a + 90.0) % 180.0 - 90.0
+
+
+def _fill_holes(mask):
+    """Lap lo ben trong (vd. diem loe sang tren mat vat), KHONG lam gon vien (khac mh.fill_holes)."""
+    m = mask.astype(np.uint8)
+    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    out = np.zeros_like(m)
+    if contours:
+        cv2.drawContours(out, contours, -1, 1, thickness=cv2.FILLED)
+    return out > 0
+
+
+class BeltColorModel:
+    """Mau bang tai tren kenh Lab a,b (trung binh + hiep phuong sai), hoc tu pixel mat bang tai moi frame."""
+
+    def __init__(self):
+        self.mean = None
+        self.cov = None
+        self.inv = None
+
+    @property
+    def ready(self):
+        return self.inv is not None
+
+    def update(self, ab, surf):
+        """ab: (h, w, 2) float32 (a, b lech 128); surf: mask pixel chac chan la mat bang tai."""
+        s = ab[surf][::7]
+        if len(s) < COLOR_MIN_SAMPLES:
+            return
+        m = s.mean(axis=0)
+        c = np.cov(s.T)
+        if self.mean is None:
+            self.mean, self.cov = m, c
+        else:
+            self.mean = self.mean + COLOR_MODEL_ALPHA * (m - self.mean)
+            self.cov = self.cov + COLOR_MODEL_ALPHA * (c - self.cov)
+        self.inv = np.linalg.inv(self.cov + COLOR_COV_FLOOR * np.eye(2))
+
+    def differs(self, ab):
+        """True = pixel khac mau bang tai."""
+        da = ab[..., 0] - np.float32(self.mean[0])
+        db = ab[..., 1] - np.float32(self.mean[1])
+        i = self.inv.astype(np.float32)
+        m2 = da * da * i[0, 0] + 2 * da * db * i[0, 1] + db * db * i[1, 1]
+        e2 = da * da + db * db
+        return (m2 > COLOR_SIGMA ** 2) & (e2 > COLOR_MIN_DAB ** 2)
 
 
 class ObjectIsolator:
@@ -65,6 +128,8 @@ class ObjectIsolator:
         self._fps = 0.0
         self._t_last = None
         self._proc_ms = 0.0
+        self._belt = BeltColorModel()
+        self._n_color = 0                    # so vat frame nay dung hinh chu nhat theo mau
 
         if self.plane_file.exists():
             try:
@@ -107,8 +172,9 @@ class ObjectIsolator:
         self._det = mh.Detector(plane, self.shape)
         self._tracker = mh.Tracker()          # mat phang moi -> theo doi lai tu dau (giong live_max_height)
 
-    def process(self, z_roi_mm):
+    def process(self, z_roi_mm, color=None):
         """z_roi_mm: depth (mm, float32) CHI vung ROI, NaN = khong hop le.
+        color: anh mau BGR CA frame (depth da align theo mau) de lam gon hinh chu nhat; None = chi depth.
         Tra ve ket qua mh.Detector.process() (them "tracks": vat dang hien thi) hoac None."""
         t0 = time.perf_counter()
         self._frames += 1
@@ -135,6 +201,7 @@ class ObjectIsolator:
                     self._calib = None
         elif self._det is not None:
             result = self._det.process(z_roi_mm)
+            self._refine_color(result, None if color is None else color[self.sl])
             for summ in self._tracker.update(result["objects"], self._frames):
                 print(f"[ISO] {mh.format_summary(summ)}")
                 self._passed.appendleft(summ)
@@ -142,6 +209,67 @@ class ObjectIsolator:
 
         self._update_stats(t0, result)
         return result
+
+    def _refine_color(self, result, color_roi):
+        """Thay o["rect"] (va o["px"]) cua tung vat bang hinh chu nhat cua mask mau neu tin duoc.
+        Giu ban depth o o["rect_depth"] / o["px_depth"]; o["mask_src"] = "color" | "depth"."""
+        self._n_color = 0
+        result["color_obj"] = None
+        for o in result["objects"]:
+            o["mask_src"] = "depth"
+        if not COLOR_REFINE or color_roi is None:
+            return
+        lab = cv2.cvtColor(color_roi, cv2.COLOR_BGR2Lab)
+        L = lab[..., 0]
+        ab = lab[..., 1:].astype(np.float32) - 128.0
+        height, valid, obj = result["height"], result["valid"], result["obj"]
+        rh, rw = obj.shape
+        color_obj = np.zeros((rh, rw), bool)
+        result["color_obj"] = color_obj
+
+        if self._belt.ready and result["objects"]:
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(obj.astype(np.uint8), connectivity=8)
+            tall = valid & (height > mh.HEIGHT_THRESH_MM)
+            m = COLOR_MARGIN_PX
+            k_win = np.ones((2 * m + 1, 2 * m + 1), np.uint8)
+            k3 = np.ones((3, 3), np.uint8)
+            for o in result["objects"]:
+                k = labels[o["y"] - self.y0, o["x"] - self.x0]   # mask depth chua dinh cao cua vat
+                if k == 0:
+                    continue
+                bx, by, bw, bh = stats[k, :4]
+                x1, y1 = max(bx - m, 0), max(by - m, 0)
+                x2, y2 = min(bx + bw + m, rw), min(by + bh + m, rh)
+                comp = labels[y1:y2, x1:x2] == k
+                core = comp & tall[y1:y2, x1:x2]                   # phan chac chan la vat (cao hon bang tai)
+                if not core.any():
+                    continue
+                win = cv2.dilate(comp.astype(np.uint8), k_win) > 0
+                ab_c = ab[y1:y2, x1:x2]
+                cm = self._belt.differs(ab_c) & win
+                chroma = np.hypot(ab_c[..., 0], ab_c[..., 1])
+                if np.median(chroma[core]) > 2 * GLARE_CHROMA:     # vat co mau -> bo loe sang trang tren bang tai
+                    cm &= ~((L[y1:y2, x1:x2] > GLARE_L) & (chroma < GLARE_CHROMA))
+                cm = cv2.morphologyEx(cm.astype(np.uint8), cv2.MORPH_OPEN, k3)
+                cm = cv2.morphologyEx(cm, cv2.MORPH_CLOSE, k3)
+                nc, cl = cv2.connectedComponents(cm, connectivity=8)
+                hit = np.unique(cl[core & (cl > 0)])
+                if nc <= 1 or len(hit) == 0:
+                    continue
+                ref = _fill_holes(np.isin(cl, hit))                # chi giu manh mau cham phan cao cua vat
+                area = int(ref.sum())
+                if area < COLOR_MIN_FRAC * core.sum() or area > COLOR_MAX_GROW * comp.sum():
+                    continue                                       # mau khong tin duoc -> giu depth
+                ys, xs = np.nonzero(ref)
+                pts = np.column_stack([xs + x1 + self.x0, ys + y1 + self.y0]).astype(np.float32)
+                o["rect_depth"], o["px_depth"] = o["rect"], o["px"]
+                o["rect"], o["px"], o["mask_src"] = cv2.minAreaRect(pts), area, "color"
+                color_obj[y1:y2, x1:x2] |= ref
+                self._n_color += 1
+
+        # Hoc mau bang tai tu pixel depth bao la mat bang tai (giong cach Detector bam do troi)
+        surf = valid & ~obj & (np.abs(height) < 3 * mh.INLIER_MM)
+        self._belt.update(ab, surf)
 
     @staticmethod
     def _track_info(t):
@@ -159,6 +287,7 @@ class ObjectIsolator:
             "peak_u": o["x"], "peak_v": o["y"],                              # diem cao nhat (pixel)
             "z_mm": round(o["z"], 1),                                        # depth tai dinh
             "edge": o["border"],                                             # cham bien ROI
+            "mask": o.get("mask_src", "depth"),                              # hinh chu nhat theo mau / depth
             "vx_px": round(float(t.vx), 2), "vy_px": round(float(t.vy), 2),  # pixel / frame
             "frames": len(t.heights),
         }
@@ -197,6 +326,10 @@ class ObjectIsolator:
                     "rms_mm": round(plane["rms_mm"], 2)},
                 "drift_mm": round(drift, 2),
                 "drift_warn": abs(drift) > mh.RECAL_WARN_MM,
+                "color": {"enabled": COLOR_REFINE, "ready": self._belt.ready,
+                          "belt_ab": None if self._belt.mean is None else
+                          [round(float(self._belt.mean[0]), 1), round(float(self._belt.mean[1]), 1)],
+                          "refined": self._n_color},                         # so vat frame nay lam gon theo mau
                 "belt_v_px": [round(float(bv[0]), 2), round(float(bv[1]), 2)],   # hoc tu cac vat (pixel/frame)
                 "error": self._last_error,
                 "t": time.time(),
@@ -213,7 +346,15 @@ class ObjectIsolator:
             cv2.rectangle(out, tuple(mh.ROI[:2]), tuple(mh.ROI[2:]), (0, 255, 0), 1)
             cv2.line(out, (mh.TRIGGER_LINE, mh.ROI[1]),(mh.TRIGGER_LINE, mh.ROI[3]),(0,255,0), 1, cv2.LINE_AA)
         if result is not None:
+            if result.get("color_obj") is not None:              # vien mask mau frame nay (vang)
+                cnts, _ = cv2.findContours(result["color_obj"].astype(np.uint8), cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(out, [c + np.array([self.x0, self.y0]) for c in cnts], -1, (0, 255, 255), 1)
             mh.draw_tracks(out, result["tracks"])
+            for t in result["tracks"]:                           # dau x = tam vat (tam da loc, robot_link dung)
+                c = (int(round(t.cx)), int(round(t.cy)))
+                cv2.drawMarker(out, c, (0, 0, 0), cv2.MARKER_TILTED_CROSS, 9, 3)
+                cv2.drawMarker(out, c, (0, 0, 255), cv2.MARKER_TILTED_CROSS, 9, 1)
         if st.get("calibrating"):
             c = st["calibrating"]
             text, col = f"HIEU CHINH {c['done']}/{c['total']} - giu bang tai trong", (0, 255, 255)
@@ -238,12 +379,19 @@ class ObjectIsolator:
         out = mh.height_to_colormap(result["height"], result["valid"])
         out = cv2.resize(out, None, fx=s, fy=s, interpolation=cv2.INTER_NEAREST)
         cnts, _ = cv2.findContours(result["obj"].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(out, [c * s + s // 2 for c in cnts], -1, (255, 255, 255), 1)   # mask tho frame nay
+        cv2.drawContours(out, [c * s + s // 2 for c in cnts], -1, (255, 255, 255), 1)   # mask depth frame nay
+        if result.get("color_obj") is not None:                                         # mask mau frame nay
+            cnts, _ = cv2.findContours(result["color_obj"].astype(np.uint8), cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(out, [c * s + s // 2 for c in cnts], -1, (0, 255, 255), 1)
         off = np.array([self.x0, self.y0], np.float32)
         for t in result["tracks"]:
             box = ((t.box() - off) * s).astype(np.int32)
             col = (0, 165, 255) if t.obj["border"] else (0, 0, 255)          # cam = cham bien ROI
             cv2.polylines(out, [box], True, col, 2)
+            c = (int(round((t.cx - self.x0) * s + s // 2)), int(round((t.cy - self.y0) * s + s // 2)))
+            cv2.drawMarker(out, c, (0, 0, 0), cv2.MARKER_TILTED_CROSS, 12, 3)   # dau x = tam vat
+            cv2.drawMarker(out, c, col, cv2.MARKER_TILTED_CROSS, 12, 1)
             label = f"#{t.id} {t.height_now():.1f}mm"
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
             org = (max(2, min(int(box[:, 0].min()), out.shape[1] - tw - 2)), max(th + 2, int(box[:, 1].min()) - 6))

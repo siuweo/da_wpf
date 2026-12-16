@@ -141,7 +141,7 @@ class Service:
         if self.iso is None:
             self.iso = ObjectIsolator(color.shape[:2], self.plane_file, self.source)
             self._iso_ready.set()
-        result = self.iso.process(z_roi_mm)
+        result = self.iso.process(z_roi_mm, color)   # color: lam gon hinh chu nhat theo mau
         if result is not None and self.link is not None:
             self.link.update(self.iso.tracks(), self.iso.plane_model(), t_capture_ms)
         if self.hub.has_clients:
@@ -239,15 +239,41 @@ def depth_to_colormap(depth_m):
 # Nguon anh: D455 that hoac phat lai video. Moi nguon goi service.set_intrinsics(...) 1 lan roi
 # service.on_frame(color_bgr, depth_bgr, z_roi_mm, t_capture_ms) moi frame.
 # ---------------------------------------------------------------------------
+TIME_REPORT_FRAMES = 300   # in dong [TIME] o frame dau va moi bay nhieu frame
+
+
 def capture_time_ms(rs, frame):
     """Thoi diem chup (time.time() * 1000). Dung timestamp cua camera neu o mien global time (da dong bo
     voi dong ho may), khong thi lay luc nhan frame."""
+    t, _ = capture_time_info(rs, frame)
+    return t
+
+
+def capture_time_info(rs, frame):
+    """(thoi diem chup ms, nguon): nguon = "global_time" | "fallback:<mien>" (lay luc nhan -> age_ms THIEU
+    do tre chup -> nhan cua camera, robot toi tre)."""
     t_now = now_ms()
-    if frame.get_frame_timestamp_domain() == rs.timestamp_domain.global_time:
+    domain = frame.get_frame_timestamp_domain()
+    if domain == rs.timestamp_domain.global_time:
         t = frame.get_timestamp()
         if 0.0 <= t_now - t < 1000.0:
-            return t
-    return t_now
+            return t, "global_time"
+        return t_now, f"fallback:global_time lech {t_now - t:.0f} ms"
+    return t_now, f"fallback:{domain}"
+
+
+def enable_global_time(rs, dev):
+    """Bat global_time_enabled tren moi sensor ho tro (timestamp frame theo dong ho may)."""
+    for s in dev.query_sensors():
+        name = s.get_info(rs.camera_info.name) if s.supports(rs.camera_info.name) else "?"
+        if s.supports(rs.option.global_time_enabled):
+            try:
+                s.set_option(rs.option.global_time_enabled, 1)
+                print(f"[TIME] {name}: global_time_enabled = {s.get_option(rs.option.global_time_enabled):.0f}")
+            except RuntimeError as exc:
+                print(f"[TIME] {name}: khong bat duoc global time ({exc})")
+        else:
+            print(f"[TIME] {name}: khong ho tro global_time_enabled")
 
 
 def run_realsense(hub, service, json_path):
@@ -268,6 +294,7 @@ def run_realsense(hub, service, json_path):
         sensor = dev.first_depth_sensor()
         sensor.set_option(rs.option.enable_auto_exposure, 0)
         sensor.set_option(rs.option.exposure, float(DEPTH_EXPOSURE_US))
+    enable_global_time(rs, dev)
 
     pipeline = rs.pipeline()
     config = rs.config()
@@ -284,6 +311,7 @@ def run_realsense(hub, service, json_path):
         sl = mh.roi_slices((HEIGHT, WIDTH))
         print(f"D455 S/N {serial}: RGB {WIDTH}x{HEIGHT}@{FPS}, depth {dw}x{dh}@{dfps} -> align ve RGB,"
               f" depth scale {depth_scale} m, ROI {mh.ROI}")
+        n_frames, n_fallback = 0, 0
         while hub.running:
             frames = align.process(pipeline.wait_for_frames(timeout_ms=5000))
             color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
@@ -295,7 +323,14 @@ def run_realsense(hub, service, json_path):
             z_roi = z16_roi.astype(np.float32) * to_mm
             z_roi[z16_roi == 0] = np.nan
             depth_bgr = depth_to_colormap(z16.astype(np.float32) * depth_scale) if hub.has_clients else None
-            service.on_frame(color, depth_bgr, z_roi, capture_time_ms(rs, color_frame))
+            t_cap, src = capture_time_info(rs, color_frame)
+            n_frames += 1
+            n_fallback += src != "global_time"
+            if n_frames == 1 or n_frames % TIME_REPORT_FRAMES == 0:
+                note = "" if src == "global_time" else " -> CANH BAO: age_ms thieu do tre camera (robot toi tre)"
+                print(f"[TIME] timestamp {src} | tre chup->xu ly {now_ms() - t_cap:.0f} ms | "
+                      f"fallback {n_fallback}/{n_frames} frame{note}")
+            service.on_frame(color, depth_bgr, z_roi, t_cap)
     finally:
         pipeline.stop()
 
