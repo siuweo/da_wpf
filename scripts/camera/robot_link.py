@@ -12,9 +12,13 @@ Quy doi 1 diem (u, v) tren MAT TREN cua vat cao h (mm so voi bang tai):
 Goi tin (1 dong JSON):
     {"Device":"Camera","camera_detect_id":1,"track_id":7,"x":..,"y":..,"z":..,"theta":..,
      "vx":..,"vy":..,"age_ms":..,"h_mm":..,"len_mm":..,"wid_mm":..,"speed_mm_s":..}
-  x, y      : tam vat (he robot, mm) tai thoi diem chup frame do, da cong TRIM_MM doc bang tai
+  x, y      : tam vat (he robot, mm) tai thoi diem chup frame cuoi con nam tron trong ROI, da cong TRIM_MM.
+              Lay tu duong thang khop qua tam THO (chua loc) cua moi frame trong ROI, KHONG dung tam da
+              loc cua Tracker: bo loc hoc van toc luc vat dang di qua mep ROI (tam phan nhin thay chi
+              chay ~1/2 toc do) nen vi tri loc bi tre roi duoi kip -> van toc khop bi cao ~3 %,
+              robot toi truoc vat ~1 cm sau ~4 s.
   z         : Z gap = belt_z_mm + h + GRAB_DZ_MM (khong thap hon belt_z_mm + GRAB_MIN_ABOVE_BELT_MM),
-              hoac SEND_Z_MM neu dat (Z co dinh); luon <= Z_MAX_MM (39.2)
+              hoac SEND_Z_MM neu dat (Z co dinh)
   z_top     : Z mat tren vat = belt_z_mm + h (de doi chieu)
   theta     : goc 1 canh cua vat trong he robot + THETA_OFFSET_DEG, dua ve (-45, 45] (do).
               Vat vuong (khoi lap phuong): 2 canh vuong goc deu kep duoc -> chon canh gan theta = 0
@@ -37,11 +41,9 @@ import numpy as np
 # ====================== CAU HINH ======================
 GUI_HOST, GUI_PORT = "127.0.0.1", 7500
 DETECT_ID = 1               # camera_detect_id: loai vat (GUI chon nhanh IF theo so nay). Tam thoi co dinh
-SEND_Z_MM = -13.9           # Z co dinh (mm, trong [-110.8, 39.2]), bo qua chieu cao vat. None = Z theo chieu cao vat:
-                            # belt_z_mm + h + GRAB_DZ_MM
-GRAB_DZ_MM = 5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
-GRAB_MIN_ABOVE_BELT_MM = 2.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
-Z_MAX_MM = 39.2             # Z cao nhat robot toi duoc (truc len het, = Z_HOME ben IPC). Z > muc nay -> IPC bao loi PICK
+SEND_Z_MM = None            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
+GRAB_DZ_MM = -5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
+GRAB_MIN_ABOVE_BELT_MM = 5.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
 TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
 THETA_OFFSET_DEG = 0.0      # goc kep = goc canh dai vat + muc nay
 MIN_INSIDE_FRAMES = 5       # vat phai nam tron trong ROI >= bay nhieu frame moi gui
@@ -192,7 +194,10 @@ class RobotLink:
             if fresh_inside:
                 st["inside"] += 1
                 st["snap"] = self._measure(tr, plane, t_capture_ms)
-                st["hist"].append((t_capture_ms / 1000.0, st["snap"]["xy"]))
+                # Tam THO cua frame nay (minAreaRect cua mask), khong qua bo loc alpha-beta
+                (u_raw, v_raw), _, _ = tr.obj["rect"]
+                p_raw = self.to_robot(u_raw, v_raw, st["snap"]["h"], plane)[:2]
+                st["hist"].append((t_capture_ms / 1000.0, p_raw))
             elif st["inside"] >= MIN_INSIDE_FRAMES:       # bat dau cham bien / mat dau -> dang ra khoi ROI
                 self._send(tr.id, st)
         alive = set(tracks)
@@ -224,13 +229,25 @@ class RobotLink:
         k = float(np.polyfit(t - t[0], s, 1)[0])
         return k if 0.0 <= k <= SPEED_MAX_MM_S else None
 
+    @staticmethod
+    def _fit_position(hist, t_end):
+        """Vi tri (XY robot) tai t_end tu duong thang khop qua cac tam tho. None neu qua it frame."""
+        if len(hist) < MIN_INSIDE_FRAMES:
+            return None
+        t = np.array([h[0] for h in hist]) - t_end
+        if np.ptp(t) <= 0:
+            return None
+        P = np.array([h[1] for h in hist])
+        return np.array([np.polyfit(t, P[:, j], 1)[1] for j in range(2)])   # gia tri tai t = t_end
+
     def _send(self, tid, st):
         st["sent"] = True
         k = self._belt_speed(st["hist"])
         if k is not None:
             self.speed = k if self.speed is None else self.speed + SPEED_ALPHA * (k - self.speed)
         snap = st["snap"]
-        xy = snap["xy"] + self.trim * self.dir
+        xy_fit = self._fit_position(st["hist"], snap["t_ms"] / 1000.0)
+        xy = (xy_fit if xy_fit is not None else snap["xy"]) + self.trim * self.dir
         z_top = self.belt_z + snap["h"]
         z_floor = self.belt_z + GRAB_MIN_ABOVE_BELT_MM
         z = self.send_z if self.send_z is not None else z_top + self.grab_dz
@@ -238,10 +255,6 @@ class RobotLink:
             print(f"[ROBOT] CANH BAO vat #{tid}: Z gap {z:.1f} thap hon bang tai + {GRAB_MIN_ABOVE_BELT_MM:.0f} mm"
                   f" -> dung {z_floor:.1f} (cao vat {snap['h']:.1f} mm)")
             z = z_floor
-        if z > Z_MAX_MM:
-            print(f"[ROBOT] CANH BAO vat #{tid}: Z gap {z:.1f} cao hon Z max {Z_MAX_MM:.1f} mm -> dung {Z_MAX_MM:.1f}"
-                  f" (cao vat {snap['h']:.1f} mm)")
-            z = Z_MAX_MM
         msg = {"Device": "Camera", "camera_detect_id": DETECT_ID, "track_id": tid,
                "x": round(float(xy[0]), 2), "y": round(float(xy[1]), 2), "z": round(float(z), 2),
                "z_top": round(float(z_top), 2),
