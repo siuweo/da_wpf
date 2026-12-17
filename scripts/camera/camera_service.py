@@ -129,9 +129,13 @@ class Service:
         self.source = source
         self.link = link
         self.iso = None
+        self.intr = None
         self._iso_ready = threading.Event()
 
     def set_intrinsics(self, intr):
+        self.intr = intr
+        if self.iso is not None:
+            self.iso.set_intrinsics(intr)
         if self.link is not None:
             self.link.set_intrinsics(intr)
 
@@ -140,6 +144,8 @@ class Service:
         t_capture_ms: thoi diem chup (time.time() * 1000)."""
         if self.iso is None:
             self.iso = ObjectIsolator(color.shape[:2], self.plane_file, self.source)
+            if self.intr is not None:
+                self.iso.set_intrinsics(self.intr)   # can cho phep bo mat ben (TOP_FACE)
             self._iso_ready.set()
         result = self.iso.process(z_roi_mm, color)   # color: lam gon hinh chu nhat theo mau
         if result is not None and self.link is not None:
