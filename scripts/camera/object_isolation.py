@@ -135,6 +135,7 @@ class ObjectIsolator:
         self._t_last = None
         self._proc_ms = 0.0
         self._belt = BeltColorModel()
+        self.marker_reader = None            # aruco_debug.MarkerReader: marker = vat (--aruco), bo qua vat thuong
         self._n_color = 0                    # so vat frame nay dung hinh chu nhat theo mau
         self._n_top = 0                      # ... trong do da bo duoc mat ben
         h, w = self.shape                    # pinhole (fx, fy, ppx, ppy); set_intrinsics() thay bang so that
@@ -241,7 +242,11 @@ class ObjectIsolator:
                     self._calib = None
         elif self._det is not None:
             result = self._det.process(z_roi_mm)
-            self._refine_color(result, None if color is None else color[self.sl])
+            if self.marker_reader is not None:
+                result.update(d=self._det.d, inv_fit=self._det.inv_fit)
+                result["objects"] = self.marker_reader.objects(color, result, self.sl)
+            else:
+                self._refine_color(result, None if color is None else color[self.sl])
             for summ in self._tracker.update(result["objects"], self._frames):
                 print(f"[ISO] {mh.format_summary(summ)}")
                 self._passed.appendleft(summ)
@@ -407,6 +412,10 @@ class ObjectIsolator:
                 c = (int(round(t.cx)), int(round(t.cy)))
                 cv2.drawMarker(out, c, (0, 0, 0), cv2.MARKER_TILTED_CROSS, 9, 3)
                 cv2.drawMarker(out, c, (0, 0, 255), cv2.MARKER_TILTED_CROSS, 9, 1)
+        if self.marker_reader is not None:                       # nhac dang o che do marker
+            seen = ", ".join(f"#{t.id}=M{t.obj['marker']}" for t in (result["tracks"] if result else []))
+            for col_, th in (((0, 0, 0), 3), ((255, 200, 0), 1)):
+                cv2.putText(out, f"CHE DO ARUCO: chi nhan marker {seen}", (10, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col_, th)
         if st.get("calibrating"):
             c = st["calibrating"]
             text, col = f"HIEU CHINH {c['done']}/{c['total']} - giu bang tai trong", (0, 255, 255)

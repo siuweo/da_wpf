@@ -27,6 +27,9 @@ Cach chay (tu thu muc du an):
     python camera/camera_service.py --trim 10             # bu lech doc bang tai +10 mm khi gui cho robot
     python camera/camera_service.py --grab-dz -8          # Z gap = mat tren vat - 8 mm (mac dinh +5: bay ngang)
     python camera/camera_service.py --z 130               # Z co dinh 130 mm (bo qua chieu cao vat)
+    python camera/camera_service.py --aruco               # debug: tim vat bang MARKER ArUco dan tren vat, robot gap theo
+                                                          # marker; vat khong co marker bi bo qua (camera/aruco_debug.py)
+    python camera/camera_service.py --aruco compare       # debug: robot dung vat nhu thuong, chi do lech voi marker
 
 Ctrl+C de dung.
 """
@@ -130,6 +133,8 @@ class Service:
         self.link = link
         self.iso = None
         self.intr = None
+        self.markers = None                  # aruco_debug.MarkerReader khi chay --aruco compare
+        self.marker_objects = None           # aruco_debug.MarkerReader khi chay --aruco (marker = vat)
         self._iso_ready = threading.Event()
 
     def set_intrinsics(self, intr):
@@ -144,14 +149,19 @@ class Service:
         t_capture_ms: thoi diem chup (time.time() * 1000)."""
         if self.iso is None:
             self.iso = ObjectIsolator(color.shape[:2], self.plane_file, self.source)
+            self.iso.marker_reader = self.marker_objects
             if self.intr is not None:
                 self.iso.set_intrinsics(self.intr)   # can cho phep bo mat ben (TOP_FACE)
             self._iso_ready.set()
         result = self.iso.process(z_roi_mm, color)   # color: lam gon hinh chu nhat theo mau
         if result is not None and self.link is not None:
-            self.link.update(self.iso.tracks(), self.iso.plane_model(), t_capture_ms)
+            found = (self.markers.read(color, z_roi_mm, self.iso.sl, self.intr)
+                     if self.markers is not None and self.intr is not None else None)
+            self.link.update(self.iso.tracks(), self.iso.plane_model(), t_capture_ms, found)
         if self.hub.has_clients:
             frames = {"color": self.iso.draw(color, result), "height": self.iso.height_view(result)}
+            if self.markers is not None and self.link is not None:
+                self.link.draw_aruco(frames["color"])
             if depth_bgr is not None:      # nguon bo qua to mau depth khi chua co nguoi xem
                 frames["depth"] = depth_bgr
             self.hub.publish(frames)
@@ -386,19 +396,33 @@ def main():
                     help="Z gap so voi mat tren vat (mm): + = phia tren, - = an xuong vat")
     ap.add_argument("--z", type=float, default=SEND_Z_MM, help="Z co dinh gui cho robot (mm, <= 39.2; bo qua chieu cao vat)")
     ap.add_argument("--no-robot", action="store_true", help="khong gui vat cho GUI")
+    ap.add_argument("--aruco", nargs="?", const="pick", choices=("pick", "compare"), default=None,
+                    help="debug voi marker ArUco (ID 10-15) dan tren mat vat: pick (mac dinh) = marker la vat, robot gap "
+                         "theo marker, vat khong co marker bi bo qua; compare = robot nhu thuong, chi do lech voi marker")
     args = ap.parse_args()
 
     plane = args.plane or (PLANE_REPLAY if args.replay else PLANE_LIVE)
     link = None
-    if args.no_robot:
+    if args.aruco == "compare" and not args.cal.exists():
+        raise SystemExit(f"--aruco can {args.cal} (calibrate_cam2robot.py fit).")
+    if args.no_robot and not args.aruco:
         print("[ROBOT] Tat gui vat cho GUI (--no-robot).")
     elif not args.cal.exists():
         print(f"[ROBOT] CANH BAO: chua co {args.cal} - KHONG gui vat cho GUI. Chay calibrate_cam2robot.py fit truoc.")
     else:
         host, _, port = args.gui.rpartition(":")
-        link = RobotLink(args.cal, host or GUI_HOST, int(port), args.trim, args.z, args.grab_dz)
+        link = RobotLink(args.cal, host or GUI_HOST, int(port), args.trim, args.z, args.grab_dz,
+                         aruco=args.aruco, dry_run=args.no_robot)
     hub = FrameHub(CHANNELS)
     service = Service(hub, plane, "replay " + args.replay[1] if args.replay else "live D455", link)
+    if args.aruco:
+        from aruco_debug import MarkerReader
+        if args.aruco == "pick":
+            service.marker_objects = MarkerReader()
+        else:
+            service.markers = MarkerReader()
+        print("[ARUCO] Debug marker: " + ("MARKER = VAT, robot gap theo marker (ID 10-15); vat khong co marker bi BO QUA."
+                                          if args.aruco == "pick" else "chi so sanh, robot dung hinh chu nhat nhu cu."))
     server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, service))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

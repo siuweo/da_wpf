@@ -46,6 +46,7 @@ GRAB_DZ_MM = 5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay
 GRAB_MIN_ABOVE_BELT_MM = 5.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
 TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
 THETA_OFFSET_DEG = 0.0      # goc kep = goc canh dai vat + muc nay
+MARKER_MAX_MISSES = 4       # --aruco: khong doc duoc marker <= bay nhieu frame lien tiep -> cho, chua gui
 MIN_INSIDE_FRAMES = 5       # vat phai nam tron trong ROI >= bay nhieu frame moi gui
 SPEED_MIN_FRAMES = 10       # can >= bay nhieu frame cua 1 vat de do van toc bang tai
 SPEED_ALPHA = 0.3           # lam muot van toc bang tai giua cac vat
@@ -54,6 +55,7 @@ HIST_LEN = 90               # so frame giu lai moi vat de do van toc
 MAX_SEND_AGE_MS = 2000.0    # goi cho gui qua lau (mat ket noi GUI) -> bo
 INTR_TOL = 0.005            # intrinsics lech > 0.5 % so voi luc hieu chinh -> canh bao
 PICK_LOG = Path(__file__).resolve().parent.parent / "pick_log.csv"   # 1 dong / vat gui di (debug truot Y)
+ARUCO_LOG = PICK_LOG.with_name("aruco_log.csv")   # --aruco: 1 dong / vat, hinh chu nhat so voi marker
 # ======================================================
 
 
@@ -70,6 +72,11 @@ def _long_side(w, h, a):
 
 def _wrap90(deg):
     return (deg + 90.0) % 180.0 - 90.0
+
+
+def _wrap45(deg):
+    """Lech goc giua 2 canh cua hinh vuong (doi xung 90 do) -> [-45, 45)."""
+    return float((deg + 45.0) % 90.0 - 45.0)
 
 
 class GuiSender:
@@ -129,7 +136,11 @@ class RobotLink:
     """Goi update() moi frame (luong camera). status() an toan goi tu luong khac."""
 
     def __init__(self, cal_path, host=GUI_HOST, port=GUI_PORT, trim_mm=TRIM_MM, send_z=SEND_Z_MM,
-                 grab_dz=GRAB_DZ_MM):
+                 grab_dz=GRAB_DZ_MM, aruco=None, dry_run=False):
+        """aruco: None | "pick" (vat = marker, do ObjectIsolator tim) | "compare" (do lech hinh chu nhat - marker).
+        dry_run: tinh va in nhung KHONG gui cho GUI."""
+        self.aruco, self.dry_run = aruco, dry_run
+        self._aruco_now, self._aruco_last = [], None     # do lech frame nay (de ve) / ket qua vat gan nhat
         cal = json.loads(Path(cal_path).read_text(encoding="utf-8"))
         T = np.array(cal["T_cam_to_robot"], dtype=np.float64)
         self.R, self.t = T[:3, :3], T[:3, 3]
@@ -181,24 +192,30 @@ class RobotLink:
         return self.R @ self._deproject(u, v, z) + self.t
 
     # ------------------------------------------------------------------ moi frame
-    def update(self, tracks, plane, t_capture_ms):
+    def update(self, tracks, plane, t_capture_ms, markers=None):
         """tracks: TAT CA vat dang theo doi (mh.Tracker.tracks); plane: (coef, d, troi) hoac None;
-        t_capture_ms: thoi diem chup frame (time.time() * 1000)."""
+        t_capture_ms: thoi diem chup frame (time.time() * 1000); markers: ket qua MarkerReader.read() (--aruco)."""
+        self._aruco_now = []
         if self.intr is None or plane is None:
             return
         for tr in tracks:
             st = self._st.setdefault(tr, {"inside": 0, "sent": False, "snap": None,
-                                          "hist": deque(maxlen=HIST_LEN)})
+                                          "hist": deque(maxlen=HIST_LEN), "mk": deque(maxlen=HIST_LEN)})
+            if markers and tr.misses == 0:
+                self._match_marker(tr, st, markers, plane, t_capture_ms)
             if st["sent"]:
                 continue
             fresh_inside = tr.misses == 0 and not tr.obj["border"]
             if fresh_inside:
                 st["inside"] += 1
+                st["marker"] = tr.obj.get("marker")
                 st["snap"] = self._measure(tr, plane, t_capture_ms)
                 # Tam THO cua frame nay (minAreaRect cua mask), khong qua bo loc alpha-beta
                 (u_raw, v_raw), _, _ = tr.obj["rect"]
                 p_raw = self.to_robot(u_raw, v_raw, st["snap"]["h"], plane)[:2]
                 st["hist"].append((t_capture_ms / 1000.0, p_raw))
+            elif 0 < tr.misses <= MARKER_MAX_MISSES and tr.obj.get("marker") is not None and not tr.obj["border"]:
+                continue                                  # marker nhoe vai frame, vat van con trong ROI
             elif st["inside"] >= MIN_INSIDE_FRAMES:       # bat dau cham bien / mat dau -> dang ra khoi ROI
                 self._send(tr.id, st)
         alive = set(tracks)
@@ -206,6 +223,75 @@ class RobotLink:
             st = self._st.pop(tr)
             if not st["sent"] and st["inside"] >= MIN_INSIDE_FRAMES:
                 self._send(tr.id, st)
+
+    # ------------------------------------------------------------------ debug ArUco
+    def _match_marker(self, tr, st, markers, plane, t_ms):
+        """Marker co tam nam trong hinh chu nhat cua vat -> do lech cua frame nay; luu lai neu vat con trong ROI."""
+        (u, v), (w, h), _ = tr.obj["rect"]
+        m = min(markers, key=lambda k: np.hypot(k["uv"][0] - u, k["uv"][1] - v))
+        if np.hypot(m["uv"][0] - u, m["uv"][1] - v) > max(w, h) / 2:
+            return
+        z = m["xyz"][2]
+        p = self.R @ m["xyz"] + self.t                              # y het lenh 'check'
+        c = [self.R @ self._deproject(*q, z) + self.t for q in m["corners"]]
+        e = (c[1] - c[0]) + (c[2] - c[3])                           # huong canh tren marker, he robot
+        meas = self._measure(tr, plane, t_ms)
+        box = self.to_robot(u, v, meas["h"], plane)[:2]
+        s = {"t": t_ms / 1000.0, "id": m["id"], "xy": p[:2], "box": box, "theta": float(np.degrees(np.arctan2(e[1], e[0]))),
+             "dtheta": _wrap45(meas["theta"] - np.degrees(np.arctan2(e[1], e[0]))),
+             "dh": meas["h"] - (p[2] - self.belt_z)}
+        self._aruco_now.append((tr.id, s, m, (u, v)))
+        if not tr.obj["border"] and not st["sent"]:
+            st["mk"].append(s)
+
+    def _aruco_report(self, tid, st, t_end):
+        """So sanh hinh chu nhat - marker cho 1 vat (in + ghi ARUCO_LOG). None neu thay marker qua it frame."""
+        mk = list(st["mk"])
+        if len(mk) < MIN_INSIDE_FRAMES:
+            print(f"[ARUCO] Vat #{tid}: chi thay marker {len(mk)}/{len(st['hist'])} frame - khong so sanh duoc "
+                  "(nhoe, loe sang, hoac khong co marker).")
+            return None
+        hist = [(s["t"], s["xy"]) for s in mk]
+        xy = self._fit_position(hist, t_end)
+        d = np.array([s["box"] - s["xy"] for s in mk])
+        a0 = mk[-1]["theta"]                                        # trung vi goc quanh frame cuoi (doi xung 90 do)
+        r = {"id": mk[-1]["id"], "n": len(mk), "frames": len(st["hist"]), "hist": hist, "xy": xy,
+             "theta": a0 + float(np.median([_wrap45(s["theta"] - a0) for s in mk])),
+             "d": d.mean(axis=0), "sd": d.std(axis=0), "dtheta": float(np.median([s["dtheta"] for s in mk])),
+             "dh": float(np.median([s["dh"] for s in mk])), "v": self._belt_speed(hist), "v_box": self._belt_speed(st["hist"])}
+        num = lambda x: "-" if x is None else f"{x:.1f}"
+        print(f"[ARUCO] Vat #{tid} marker {r['id']} ({r['n']}/{r['frames']} frame): HOP - MARKER = "
+              f"X {r['d'][0]:+.1f} (+-{r['sd'][0]:.1f})  Y {r['d'][1]:+.1f} (+-{r['sd'][1]:.1f}) mm, goc {r['dtheta']:+.1f} do, "
+              f"cao {r['dh']:+.1f} mm | marker X {xy[0]:.1f} Y {xy[1]:.1f} | van toc hop {num(r['v_box'])} / marker {num(r['v'])} mm/s")
+        try:
+            new = not ARUCO_LOG.exists()
+            with ARUCO_LOG.open("a", encoding="utf-8") as f:
+                if new:
+                    f.write("time,track_id,marker_id,mode,marker_x,marker_y,box_minus_marker_x,box_minus_marker_y,sd_x,sd_y,"
+                            "dtheta_deg,dheight_mm,speed_box_mm_s,speed_marker_mm_s,marker_frames,box_frames\n")
+                row = [*xy, *r["d"], *r["sd"], r["dtheta"], r["dh"], r["v_box"], r["v"]]
+                f.write(",".join([time.strftime("%Y-%m-%d %H:%M:%S"), str(tid), str(r["id"]), self.aruco or "",
+                                  *("" if x is None else f"{x:.2f}" for x in row), str(r["n"]), str(r["frames"])]) + "\n")
+        except OSError as exc:
+            print(f"[ARUCO] Khong ghi duoc {ARUCO_LOG.name}: {exc}")
+        with self._lock:
+            self._aruco_last = {"track_id": tid, "marker_id": r["id"], "dx": round(float(r["d"][0]), 2),
+                                "dy": round(float(r["d"][1]), 2), "dtheta": round(r["dtheta"], 2)}
+        return r
+
+    def draw_aruco(self, img):
+        """Ve marker (xanh duong), duong noi tam marker -> tam hop, va do lech (mm) cua frame nay len anh RGB."""
+        import cv2
+        for k, (tid, s, m, (u, v)) in enumerate(self._aruco_now):
+            c = tuple(int(round(q)) for q in m["uv"])
+            cv2.polylines(img, [m["corners"].round().astype(np.int32)], True, (255, 128, 0), 1)
+            cv2.line(img, c, (int(round(u)), int(round(v))), (255, 128, 0), 1)
+            cv2.drawMarker(img, c, (255, 128, 0), cv2.MARKER_CROSS, 11, 1)
+            d = s["box"] - s["xy"]
+            text = (f"#{tid} M{s['id']} X{s['xy'][0]:.1f} Y{s['xy'][1]:.1f} | HOP-MARKER X{d[0]:+.1f} Y{d[1]:+.1f} mm "
+                    f"goc {s['dtheta']:+.1f}")
+            for col, th in (((0, 0, 0), 3), ((255, 200, 0), 1)):
+                cv2.putText(img, text, (10, 48 + 18 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, th)
 
     def _measure(self, tr, plane, t_ms):
         h = tr.height_now()
@@ -243,11 +329,13 @@ class RobotLink:
 
     def _send(self, tid, st):
         st["sent"] = True
-        k = self._belt_speed(st["hist"])
+        snap, hist = st["snap"], st["hist"]
+        if self.aruco == "compare":
+            self._aruco_report(tid, st, snap["t_ms"] / 1000.0)
+        k = self._belt_speed(hist)
         if k is not None:
             self.speed = k if self.speed is None else self.speed + SPEED_ALPHA * (k - self.speed)
-        snap = st["snap"]
-        xy_fit = self._fit_position(st["hist"], snap["t_ms"] / 1000.0)
+        xy_fit = self._fit_position(hist, snap["t_ms"] / 1000.0)
         xy = (xy_fit if xy_fit is not None else snap["xy"]) + self.trim * self.dir
         z_top = self.belt_z + snap["h"]
         z_floor = self.belt_z + GRAB_MIN_ABOVE_BELT_MM
@@ -265,13 +353,15 @@ class RobotLink:
         if self.speed is not None:
             v = self.speed * self.dir
             msg.update(vx=round(float(v[0]), 2), vy=round(float(v[1]), 2), speed_mm_s=round(self.speed, 1))
-        self.sender.send(msg, snap["t_ms"])
+        if not self.dry_run:
+            self.sender.send(msg, snap["t_ms"])
         speed = f"{self.speed:.1f} mm/s" if self.speed is not None else "chua do (GUI dung cai dat)"
         own = f"{k:.1f}" if k is not None else "-"
-        print(f"[ROBOT] Gui vat #{tid}: X {msg['x']:.1f} Y {msg['y']:.1f} Z {msg['z']:.1f} (mat tren {z_top:.1f}) "
+        head = ("KHONG gui (--no-robot)" if self.dry_run else "Gui") + ("" if st.get("marker") is None else f" MARKER {st['marker']}:")
+        print(f"[ROBOT] {head} vat #{tid}: X {msg['x']:.1f} Y {msg['y']:.1f} Z {msg['z']:.1f} (mat tren {z_top:.1f}) "
               f"goc {msg['theta']:+.1f} | cao {snap['h']:.1f} mm, {snap['len']:.0f}x{snap['wid']:.0f} mm"
-              f" | bang tai {speed} (vat nay {own} mm/s, {len(st['hist'])} frame)")
-        self._log_pick(tid, msg, k, len(st["hist"]), snap["t_ms"])
+              f" | bang tai {speed} (vat nay {own} mm/s, {len(hist)} frame)")
+        self._log_pick(tid, msg, k, len(hist), snap["t_ms"])
         with self._lock:
             self._last = dict(msg)
 
@@ -291,8 +381,8 @@ class RobotLink:
 
     def status(self):
         with self._lock:
-            last = self._last
-        return {"enabled": True, "gui_connected": self.sender.connected, "sent": self.sender.sent,
+            last, aruco = self._last, self._aruco_last
+        return {"enabled": not self.dry_run, "aruco_mode": self.aruco, "aruco_last": aruco, "gui_connected": self.sender.connected, "sent": self.sender.sent,
                 "belt_speed_mm_s": None if self.speed is None else round(self.speed, 1),
                 "trim_mm": self.trim, "send_z": self.send_z, "grab_dz_mm": self.grab_dz,
                 "belt_z_mm": self.belt_z, "last": last}
