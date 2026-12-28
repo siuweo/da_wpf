@@ -53,14 +53,12 @@ The camera measures the empty belt surface once. After that, it measures each pa
    ```
    py camera\camera_service.py
    ```
-2. **Open the window:** in the GUI, go to **Window > Camera**, then the **Tách vật** tab.
+2. **Open the window:** in the GUI, go to **Window > Camera**.
 3. **Clear the belt:** inside the green ROI box, the belt must be **empty**, with no parts and no hands.
 4. **Calibrate:** click **Hiệu chỉnh băng tải** and confirm. It collects 30 frames (about 1 s) and saves `plane_live.json`.
 5. **Check the result:** the status line shows the distance (about 408 mm), the tilt (about 2°), and the RMS.
    - **Drift:** "trôi" (drift) should stay near 0 mm.
    - **Height:** a part of known height should read within 1–2 mm.
-
-You can also do this without the GUI: run `py live_max_height.py` and press **C**.
 
 **Redo A** if the camera moves, if `d455.json` changes, or if the drift warning appears (more than 3 mm).
 
@@ -174,7 +172,6 @@ The first part after startup has no measured belt speed yet, so the GUI uses its
 | GX Works (online monitor) | PC | B and C (running pulse total) |
 | `camera\camera_service.py` | PC | A, and at runtime. **Stop it during B and C.** |
 | `camera\calibrate_cam2robot.py` | PC | B and C (`target`, `belt`, `camera`, `robot`, `fit`, `check`, `status`) |
-| `live_max_height.py` | PC | A (optional, without the GUI) |
 
 | File (in `scripts/`) | Contents | Recreated by |
 |---|---|---|

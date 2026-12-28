@@ -15,15 +15,13 @@ ID 10-15: khac tam hieu chinh (0-5). Cung tu dien DICT_4X4_50.
 
 import argparse
 import struct
-import sys
 import zlib
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from calibrate_cam2robot import ARUCO_DICT, DEPTH_AREA, deproject, make_detector, marker_center  # noqa: E402
+from calibrate_cam2robot import ARUCO_DICT, DEPTH_AREA, deproject, make_detector, marker_center
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "aruco_markers"
 IDS = range(10, 16)

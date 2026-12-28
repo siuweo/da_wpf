@@ -11,20 +11,17 @@ Quy doi 1 diem (u, v) tren MAT TREN cua vat cao h (mm so voi bang tai):
 
 Goi tin (1 dong JSON):
     {"Device":"Camera","camera_detect_id":1,"track_id":7,"x":..,"y":..,"z":..,"theta":..,
-     "vx":..,"vy":..,"age_ms":..,"h_mm":..,"len_mm":..,"wid_mm":..,"speed_mm_s":..}
-  x, y      : tam vat (he robot, mm) tai thoi diem chup frame cuoi con nam tron trong ROI, da cong TRIM_MM.
-              Lay tu duong thang khop qua tam THO (chua loc) cua moi frame trong ROI, KHONG dung tam da
-              loc cua Tracker: bo loc hoc van toc luc vat dang di qua mep ROI (tam phan nhin thay chi
-              chay ~1/2 toc do) nen vi tri loc bi tre roi duoi kip -> van toc khop bi cao ~3 %,
-              robot toi truoc vat ~1 cm sau ~4 s.
+     "vx":..,"vy":..,"age_ms":..,"h_mm":..,"len_mm":..,"wid_mm":..}
+  x, y      : tam vat (he robot, mm) tai thoi diem chup frame cuoi con nam tron trong ROI, da cong TRIM_MM
+              va OFFSET_X_SEND / OFFSET_Y_SEND. = trung binh tam THO (chua loc) cua moi frame trong ROI, moi tam
+              dua ve thoi diem do theo van toc bang tai BELT_SPEED_MM_S. KHONG dung tam da loc cua Tracker.
   z         : Z gap = belt_z_mm + h + GRAB_DZ_MM (khong thap hon belt_z_mm + GRAB_MIN_ABOVE_BELT_MM),
               hoac SEND_Z_MM neu dat (Z co dinh)
   z_top     : Z mat tren vat = belt_z_mm + h (de doi chieu)
   theta     : goc 1 canh cua vat trong he robot + THETA_OFFSET_DEG, dua ve (-45, 45] (do).
               Vat vuong (khoi lap phuong): 2 canh vuong goc deu kep duoc -> chon canh gan theta = 0
               nhat, dung cu xoay toi da 45 do; canh "dai" do minAreaRect chon theo nhieu nen khong dung
-  vx, vy    : van toc bang tai (mm/s, he robot) do tu cac vat da di qua. Chua do duoc -> khong gui,
-              GUI dung Vx/Vy bang tai trong cai dat
+  vx, vy    : van toc bang tai (mm/s, he robot) = BELT_SPEED_MM_S theo chieu bang tai (belt_dir)
   age_ms    : tu luc chup frame toi luc gui (GUI cong them do tre cua no)
 """
 
@@ -37,37 +34,31 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
+import pyrealsense2 as rs
+
+from d455 import ROOT, now_ms
+from detection import long_side
 
 # ====================== CAU HINH ======================
 GUI_HOST, GUI_PORT = "127.0.0.1", 7500
 DETECT_ID = 1               # camera_detect_id: loai vat (GUI chon nhanh IF theo so nay). Tam thoi co dinh
-SEND_Z_MM = 25.0            # Z co dinh gui cho robot (mm), vd 130.0. None = tinh theo chieu cao vat (duoi)
-GRAB_DZ_MM = 5.0            # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
-GRAB_MIN_ABOVE_BELT_MM = 5.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
+SEND_Z_MM = None            # Z co dinh gui cho robot (mm, trong [-110.8, 39.2]). None = theo chieu cao vat (duoi)
+GRAB_DZ_MM = -20.0           # Z gap so voi MAT TREN vat (mm): + = phia tren (bay ngang, chua gap), - = an xuong vat
+GRAB_MIN_ABOVE_BELT_MM = 2.0  # Z gap khong bao gio thap hon mat bang tai + muc nay (bao ve khi do cao sai)
 TRIM_MM = 0.0               # bu lech doc bang tai (mm, + = theo chieu bang tai chay). Chinh khi thu bam theo
 THETA_OFFSET_DEG = 0.0      # goc kep = goc canh dai vat + muc nay
 MARKER_MAX_MISSES = 4       # --aruco: khong doc duoc marker <= bay nhieu frame lien tiep -> cho, chua gui
 MIN_INSIDE_FRAMES = 5       # vat phai nam tron trong ROI >= bay nhieu frame moi gui
-SPEED_MIN_FRAMES = 10       # can >= bay nhieu frame cua 1 vat de do van toc bang tai
-SPEED_ALPHA = 0.3           # lam muot van toc bang tai giua cac vat
-SPEED_MAX_MM_S = 1000.0     # van toc do duoc ngoai [0, muc nay] -> bo
-HIST_LEN = 90               # so frame giu lai moi vat de do van toc
+BELT_SPEED_MM_S = 104.5     # van toc bang tai (mm/s), CO DINH - do bang marker ArUco (--aruco compare).
+                            # Doi toc do bang tai -> do lai. Khong do tung vat: vat thuong cho 0-125 mm/s
+SPEED_MIN_FRAMES = 10       # --aruco compare: can >= bay nhieu frame marker de in van toc do duoc
+HIST_LEN = 90               # so frame giu lai moi vat (tam tho, de tinh vi tri luc gui)
 MAX_SEND_AGE_MS = 2000.0    # goi cho gui qua lau (mat ket noi GUI) -> bo
 INTR_TOL = 0.005            # intrinsics lech > 0.5 % so voi luc hieu chinh -> canh bao
-PICK_LOG = Path(__file__).resolve().parent.parent / "pick_log.csv"   # 1 dong / vat gui di (debug truot Y)
-ARUCO_LOG = PICK_LOG.with_name("aruco_log.csv")   # --aruco: 1 dong / vat, hinh chu nhat so voi marker
+ARUCO_LOG = ROOT / "aruco_log.csv"   # --aruco compare: 1 dong / vat
+OFFSET_X_SEND = -2.09       # bu lech co dinh X (mm, he robot) cong vao vi tri gui di - do bang marker ArUco
+OFFSET_Y_SEND = -4.53       # bu lech co dinh Y (mm, he robot)
 # ======================================================
-
-
-def now_ms():
-    return time.time() * 1000.0
-
-
-def _long_side(w, h, a):
-    """Hinh chu nhat OpenCV (w, h, goc) -> (dai, rong, goc canh dai trong (-90, 90])."""
-    if w < h:
-        w, h, a = h, w, a + 90.0
-    return w, h, (a + 90.0) % 180.0 - 90.0
 
 
 def _wrap90(deg):
@@ -150,7 +141,7 @@ class RobotLink:
         self.cal_intr = cal.get("intrinsics")
         self.trim, self.send_z, self.grab_dz = float(trim_mm), send_z, float(grab_dz)
         self.intr = None
-        self.speed = None                                # mm/s doc theo self.dir
+        self.v = BELT_SPEED_MM_S * self.dir              # van toc bang tai (mm/s, XY robot)
         self._st = {}                                    # Track -> trang thai
         self._last = None
         self._lock = threading.Lock()
@@ -162,11 +153,8 @@ class RobotLink:
 
     # ------------------------------------------------------------------ hinh hoc
     def set_intrinsics(self, intr):
-        """intr: rs.intrinsics (camera that) hoac dict pinhole {fx, fy, ppx, ppy} (phat lai video)."""
+        """intr: rs.intrinsics cua luong mau."""
         self.intr = intr
-        if isinstance(intr, dict):
-            print("[ROBOT] CANH BAO: khong co intrinsics that (phat lai video) - dung pinhole xap xi.")
-            return
         c = self.cal_intr
         if not c:
             return
@@ -179,10 +167,6 @@ class RobotLink:
                   "cai dat camera da doi? Hieu chinh lai cam2robot.")
 
     def _deproject(self, u, v, z):
-        if isinstance(self.intr, dict):
-            i = self.intr
-            return np.array([(u - i["ppx"]) / i["fx"] * z, (v - i["ppy"]) / i["fy"] * z, z])
-        import pyrealsense2 as rs
         return np.array(rs.rs2_deproject_pixel_to_point(self.intr, [float(u), float(v)], float(z)))
 
     def to_robot(self, u, v, h, plane):
@@ -252,7 +236,7 @@ class RobotLink:
                   "(nhoe, loe sang, hoac khong co marker).")
             return None
         hist = [(s["t"], s["xy"]) for s in mk]
-        xy = self._fit_position(hist, t_end)
+        xy = self._fit_position(hist, t_end, self.v)
         d = np.array([s["box"] - s["xy"] for s in mk])
         a0 = mk[-1]["theta"]                                        # trung vi goc quanh frame cuoi (doi xung 90 do)
         r = {"id": mk[-1]["id"], "n": len(mk), "frames": len(st["hist"]), "hist": hist, "xy": xy,
@@ -295,7 +279,7 @@ class RobotLink:
 
     def _measure(self, tr, plane, t_ms):
         h = tr.height_now()
-        length, width, ang = _long_side(tr.w, tr.h, tr.a)
+        length, width, ang = long_side(tr.w, tr.h, tr.a)
         c = np.array([tr.cx, tr.cy])
         e1 = np.array([np.cos(np.radians(ang)), np.sin(np.radians(ang))])
         e2 = np.array([-e1[1], e1[0]])
@@ -306,37 +290,34 @@ class RobotLink:
                 "h": h, "len": float(np.hypot(*pl[:2])), "wid": float(np.hypot(*pw[:2])), "t_ms": t_ms}
 
     def _belt_speed(self, hist):
-        """Van toc doc bang tai cua 1 vat (mm/s): do doc duong thang vi tri theo thoi gian."""
+        """--aruco compare: van toc doc bang tai do duoc cua 1 vat (mm/s, do doc duong thang vi tri theo thoi gian)
+        - chi de in / ghi log, cach do lai BELT_SPEED_MM_S. Khong dung cho vat gui robot."""
         if len(hist) < SPEED_MIN_FRAMES:
             return None
         t = np.array([h[0] for h in hist])
         s = np.array([h[1] @ self.dir for h in hist])
         if np.ptp(t) <= 0:
             return None
-        k = float(np.polyfit(t - t[0], s, 1)[0])
-        return k if 0.0 <= k <= SPEED_MAX_MM_S else None
+        return float(np.polyfit(t - t[0], s, 1)[0])
 
     @staticmethod
-    def _fit_position(hist, t_end):
-        """Vi tri (XY robot) tai t_end tu duong thang khop qua cac tam tho. None neu qua it frame."""
+    def _fit_position(hist, t_end, v):
+        """Vi tri (XY robot) tai t_end: dua tung tam tho ve t_end theo van toc bang tai v (mm/s, XY) roi lay
+        trung binh. None neu qua it frame."""
         if len(hist) < MIN_INSIDE_FRAMES:
             return None
         t = np.array([h[0] for h in hist]) - t_end
-        if np.ptp(t) <= 0:
-            return None
         P = np.array([h[1] for h in hist])
-        return np.array([np.polyfit(t, P[:, j], 1)[1] for j in range(2)])   # gia tri tai t = t_end
+        return (P - np.outer(t, v)).mean(axis=0)                             # P_end = P_i - v * (t_i - t_end)
 
     def _send(self, tid, st):
         st["sent"] = True
         snap, hist = st["snap"], st["hist"]
         if self.aruco == "compare":
             self._aruco_report(tid, st, snap["t_ms"] / 1000.0)
-        k = self._belt_speed(hist)
-        if k is not None:
-            self.speed = k if self.speed is None else self.speed + SPEED_ALPHA * (k - self.speed)
-        xy_fit = self._fit_position(hist, snap["t_ms"] / 1000.0)
+        xy_fit = self._fit_position(hist, snap["t_ms"] / 1000.0, self.v)
         xy = (xy_fit if xy_fit is not None else snap["xy"]) + self.trim * self.dir
+        xy = xy + np.array([OFFSET_X_SEND, OFFSET_Y_SEND], dtype=np.float64)
         z_top = self.belt_z + snap["h"]
         z_floor = self.belt_z + GRAB_MIN_ABOVE_BELT_MM
         z = self.send_z if self.send_z is not None else z_top + self.grab_dz
@@ -349,40 +330,21 @@ class RobotLink:
                "z_top": round(float(z_top), 2),
                # (-45, 45]: vat vuong doi xung 90 do -> canh nao gan theta = 0 hon thi kep canh do
                "theta": -round(float(45.0 - (45.0 - (snap["theta"] + THETA_OFFSET_DEG)) % 90.0), 2),
-               "h_mm": round(snap["h"], 1), "len_mm": round(snap["len"], 1), "wid_mm": round(snap["wid"], 1)}
-        if self.speed is not None:
-            v = self.speed * self.dir
-            msg.update(vx=round(float(v[0]), 2), vy=round(float(v[1]), 2), speed_mm_s=round(self.speed, 1))
+               "h_mm": round(snap["h"], 1), "len_mm": round(snap["len"], 1), "wid_mm": round(snap["wid"], 1),
+               "vx": round(float(self.v[0]), 2), "vy": round(float(self.v[1]), 2)}
         if not self.dry_run:
             self.sender.send(msg, snap["t_ms"])
-        speed = f"{self.speed:.1f} mm/s" if self.speed is not None else "chua do (GUI dung cai dat)"
-        own = f"{k:.1f}" if k is not None else "-"
         head = ("KHONG gui (--no-robot)" if self.dry_run else "Gui") + ("" if st.get("marker") is None else f" MARKER {st['marker']}:")
         print(f"[ROBOT] {head} vat #{tid}: X {msg['x']:.1f} Y {msg['y']:.1f} Z {msg['z']:.1f} (mat tren {z_top:.1f}) "
               f"goc {msg['theta']:+.1f} | cao {snap['h']:.1f} mm, {snap['len']:.0f}x{snap['wid']:.0f} mm"
-              f" | bang tai {speed} (vat nay {own} mm/s, {len(hist)} frame)")
-        self._log_pick(tid, msg, k, len(hist), snap["t_ms"])
+              f" | bang tai {BELT_SPEED_MM_S:.1f} mm/s ({len(hist)} frame)")
         with self._lock:
             self._last = dict(msg)
-
-    def _log_pick(self, tid, msg, k_own, n_frames, t_capture_ms):
-        """1 dong / vat vao PICK_LOG (debug truot Y): so sanh van toc vat nay voi van toc da gui."""
-        try:
-            new = not PICK_LOG.exists()
-            with PICK_LOG.open("a", encoding="utf-8") as f:
-                if new:
-                    f.write("time,track_id,x,y,z,theta,speed_sent_mm_s,speed_part_mm_s,frames,send_delay_ms\n")
-                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')},{tid},{msg['x']},{msg['y']},{msg['z']},{msg['theta']},"
-                        f"{'' if self.speed is None else round(self.speed, 2)},"
-                        f"{'' if k_own is None else round(k_own, 2)},{n_frames},"
-                        f"{round(now_ms() - t_capture_ms, 1)}\n")
-        except OSError as exc:
-            print(f"[ROBOT] Khong ghi duoc {PICK_LOG.name}: {exc}")
 
     def status(self):
         with self._lock:
             last, aruco = self._last, self._aruco_last
         return {"enabled": not self.dry_run, "aruco_mode": self.aruco, "aruco_last": aruco, "gui_connected": self.sender.connected, "sent": self.sender.sent,
-                "belt_speed_mm_s": None if self.speed is None else round(self.speed, 1),
+                "belt_speed_mm_s": BELT_SPEED_MM_S,
                 "trim_mm": self.trim, "send_z": self.send_z, "grab_dz_mm": self.grab_dz,
                 "belt_z_mm": self.belt_z, "last": last}

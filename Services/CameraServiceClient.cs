@@ -7,7 +7,7 @@ namespace DUC_GUI.Services
     // Trạng thái tách vật từ camera/camera_service.py (GET /status). Toạ độ vẫn là PIXEL ảnh màu
     // (depth đã align theo RGB) + chiều cao so với mặt băng tải; quy đổi sang hệ robot là bước sau.
 
-    /// <summary>Một vật đang trong ROI, đã theo dõi qua nhiều frame (mh.Tracker trong max_height.py).</summary>
+    /// <summary>Một vật đang trong ROI, đã theo dõi qua nhiều frame (Tracker trong scripts/camera/detection.py).</summary>
     public sealed class IsolatedObject
     {
         public int    Id       { get; set; }   // id theo dõi, giữ nguyên khi vật trôi qua ROI

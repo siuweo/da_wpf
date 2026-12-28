@@ -1,10 +1,10 @@
 """Tach vat tren bang tai (object isolation) cho camera service.
 
-Dung nguyen bo xu ly cua max_height.py (thu muc goc du an - KHONG sua file do), giong live_max_height.py:
-  mh.Detector : mat phang bang tai co dinh -> ban do chieu cao -> tung vat (dinh cao, hinh chu nhat xoay,
-                cham bien ROI)
-  mh.Tracker  : ghep vat qua cac frame -> id on dinh, hinh chu nhat + chieu cao lam muot,
-                1 dong tong ket khi vat di qua
+Dung bo xu ly cua detection.py:
+  Detector : mat phang bang tai co dinh -> ban do chieu cao -> tung vat (dinh cao, hinh chu nhat xoay,
+             cham bien ROI)
+  Tracker  : ghep vat qua cac frame -> id on dinh, hinh chu nhat + chieu cao lam muot,
+             1 dong tong ket khi vat di qua
 Lop nay them:
   * hieu chinh theo yeu cau tu GUI (luong HTTP goi request_calibration(), luong camera thuc hien),
   * ve len anh RGB + ban do chieu cao de xem tren GUI,
@@ -14,7 +14,6 @@ Toa do o day van la PIXEL anh mau (depth da align theo RGB) + chieu cao (mm) so 
 Quy doi sang toa do robot va gui cho GUI: camera/robot_link.py.
 """
 
-import sys
 import threading
 import time
 from collections import deque
@@ -23,12 +22,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent      # thu muc du an (chua max_height.py, plane*.json)
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-import max_height as mh  # noqa: E402
+import detection as mh
+from detection import long_side
 
-CALIB_FRAMES = 30          # so frame gom khi hieu chinh (giong live_max_height.py)
+CALIB_FRAMES = 30          # so frame gom khi hieu chinh mat phang bang tai
 HEIGHT_VIS_SCALE = 2       # phong to ban do chieu cao (ROI nho) cho de nhin tren GUI
 PASSED_KEEP = 20           # so vat da di qua giu lai trong /status
 
@@ -54,13 +51,6 @@ TOP_FACE = False           # True = bo mat ben; False = hinh chu nhat bao ca mat
 TOP_LEVEL_FRAC = 0.7       # h mat tren = trung vi cac pixel cao hon ti le nay cua dinh
 TOP_CORE_TOL_MM = 4.0      # pixel depth cao hon (h - muc nay) = chac chan mat tren, dung de kiem tra
 TOP_MIN_CORE = 0.85        # mat tren tinh ra phai chua >= ti le nay cua cac pixel do, neu khong -> giu ca vien mau
-
-
-def _long_side(w, h, a):
-    """Hinh chu nhat OpenCV (w, h, goc) -> (dai, rong, goc canh dai trong (-90, 90])."""
-    if w < h:
-        w, h, a = h, w, a + 90.0
-    return w, h, (a + 90.0) % 180.0 - 90.0
 
 
 def _fill_holes(mask):
@@ -211,7 +201,7 @@ class ObjectIsolator:
     def _set_plane(self, plane):
         self._plane = plane
         self._det = mh.Detector(plane, self.shape)
-        self._tracker = mh.Tracker()          # mat phang moi -> theo doi lai tu dau (giong live_max_height)
+        self._tracker = mh.Tracker()          # mat phang moi -> theo doi lai tu dau
 
     def process(self, z_roi_mm, color=None):
         """z_roi_mm: depth (mm, float32) CHI vung ROI, NaN = khong hop le.
@@ -327,7 +317,7 @@ class ObjectIsolator:
     @staticmethod
     def _track_info(t):
         o = t.obj                                  # do do cua frame gan nhat
-        length, width, ang = _long_side(t.w, t.h, t.a)
+        length, width, ang = long_side(t.w, t.h, t.a)
         return {
             "id": t.id,
             "u": round(float(t.cx), 1), "v": round(float(t.cy), 1),        # tam da loc (pixel)

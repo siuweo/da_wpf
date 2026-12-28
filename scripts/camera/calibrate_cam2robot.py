@@ -36,22 +36,17 @@ Ghi chu:
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent          # scripts/ (chua live_max_height.py, d455.json)
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from d455 import D455, D455_JSON, HEIGHT, ROOT, WIDTH
 
 # ====================== CAU HINH ======================
 SESSION_FILE = ROOT / "cam2robot_session.json"
 OUTPUT_FILE = ROOT / "cam2robot.json"
-D455_JSON = ROOT / "d455.json"
-WIDTH, HEIGHT, FPS = 640, 480, 30   # phai giong camera_service.py
 ARUCO_DICT = cv2.aruco.DICT_4X4_50
 CAPTURE_FRAMES = 30                 # so frame lay trung vi khi chup
 MIN_DETECTIONS = 20                 # marker phai thay trong >= bay nhieu frame
@@ -263,41 +258,16 @@ def intr_to_dict(intr):
             "ppy": intr.ppy, "model": str(intr.model), "coeffs": list(intr.coeffs)}
 
 
-class Camera:
-    """D455: mau 640x480 + depth align theo mau, cung cau hinh d455.json voi camera_service.py."""
-
-    def __init__(self, json_path):
-        import pyrealsense2 as rs
-        from live_max_height import apply_json, find_d455
-        dev = find_d455(rs.context())
-        if dev is None:
-            raise SystemExit("Khong tim thay D455 (camera_service.py dang mo camera? Tat no truoc).")
-        dw, dh, dfps = WIDTH, HEIGHT, FPS
-        if json_path.exists():
-            dev, (dw, dh, dfps) = apply_json(dev, json_path)
-        else:
-            print(f"CANH BAO: khong co {json_path} - dung cai dat mac dinh (phai giong luc chay that).")
-        config = rs.config()
-        config.enable_device(dev.get_info(rs.camera_info.serial_number))
-        config.enable_stream(rs.stream.color, WIDTH, HEIGHT, rs.format.bgr8, FPS)
-        config.enable_stream(rs.stream.depth, dw, dh, rs.format.z16, dfps)
-        self.pipeline = rs.pipeline()
-        profile = self.pipeline.start(config)
-        self.to_mm = np.float32(profile.get_device().first_depth_sensor().get_depth_scale() * 1000.0)
-        self.intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-        self.align = rs.align(rs.stream.color)
-        print(f"D455: mau {WIDTH}x{HEIGHT}, depth {dw}x{dh}@{dfps} align ve mau | fx {self.intr.fx:.1f} "
-              f"fy {self.intr.fy:.1f} c ({self.intr.ppx:.1f}, {self.intr.ppy:.1f})")
+class Camera(D455):
+    """D455 cho hieu chinh (cung cau hinh d455.json voi camera_service.py).
+    grab() -> (anh mau, depth mm ca frame; 0 = khong hop le) hoac None."""
 
     def grab(self):
-        frames = self.align.process(self.pipeline.wait_for_frames(timeout_ms=5000))
-        c, d = frames.get_color_frame(), frames.get_depth_frame()
-        if not c or not d:
+        f = self.frames()
+        if f is None:
             return None
+        c, d = f
         return np.asanyarray(c.get_data()).copy(), np.asanyarray(d.get_data()).astype(np.float32) * self.to_mm
-
-    def close(self):
-        self.pipeline.stop()
 
 
 def capture_markers(cam, n=CAPTURE_FRAMES):

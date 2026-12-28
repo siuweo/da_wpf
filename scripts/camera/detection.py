@@ -1,29 +1,15 @@
-"""Do chieu cao lon nhat cua vat so voi mat bang tai, tu video depth (+ RGB) cua D455.
-Ban thoi gian thuc: KHONG RANSAC, KHONG anh nen.
+"""Tach vat tren bang tai tu depth D455 (da align theo anh mau 640x480): mat phang bang tai, ban do chieu cao,
+tung vat (Detector) va theo doi vat qua cac frame (Tracker). Khong RANSAC, khong anh nen.
 
-Mat phang bang tai duoc do 1 LAN (hieu chinh) roi luu vao plane.json.
-Moi frame chi can:
+Mat phang bang tai do 1 LAN (hieu chinh, bang tai TRONG) roi luu vao plane_live.json. Moi frame:
   1. Chieu cao = khoang cach vuong goc den mat phang co dinh (tu bu do nghieng camera).
   2. Vat = pixel cao hon mat phang > HEIGHT_THRESH_MM, gop manh, lap lo.
      Canh depth (buoc nhay lon) giup khep vien vat; pixel tren canh bi loai khi lay max.
   3. Chieu cao lon nhat lay tren ban do da loc trung vi (1 pixel nhieu khong day max len).
-Chi xu ly vung ROI -> nhanh hon ~5 lan so voi ca frame.
-
-Buoc 1 - hieu chinh (1 lan, bang tai TRONG, khong co vat, khong co tay):
-  python max_height.py --calibrate                      (30 frame dau cua depth_color.mp4)
-  python max_height.py --calibrate --frame 1000 --n 60  (60 frame tu frame 1000)
-  -> luu plane.json. Phai hieu chinh lai neu camera bi di chuyen / va cham.
-Buoc 2 - do:
-  python max_height.py                                  (depth_color.mp4 + rgb.mp4)
-  python max_height.py depth_raw_16bit rgb.mp4
-  python max_height.py --no-show
-
-Phim: SPACE/P tam dung | N frame ke tiep khi tam dung | Q/ESC thoat.
-DEPTH_MIN_M / DEPTH_MAX_M phai GIONG HET luc ghi video gia mau.
-Dung voi camera truc tiep: xem class Detector (process() nhan depth tinh bang mm, vung ROI).
+Chi xu ly vung ROI. Toa do o day la PIXEL anh mau + chieu cao (mm) so voi bang tai.
+Dung boi object_isolation.py (lam gon theo mau, ve, trang thai).
 """
 
-import argparse
 import json
 import time
 from pathlib import Path
@@ -32,13 +18,9 @@ import cv2
 import numpy as np
 
 # ====================== CAU HINH ======================
-DEPTH_MIN_M = 0.1          # Phai giong script ghi
-DEPTH_MAX_M = 0.5          # Phai giong script ghi
-DEPTH_SCALE = 0.001        # m / don vi Z16 (xem dong "Depth scale" khi ghi), cho PNG 16-bit
-ROI = (135, 289, 506, 408)  # Vung xet (x1, y1, x2, y2), tinh ca bien. None = ca frame
-HFOV_DEG = 90.0            # FOV ngang camera RGB D455 (depth da align theo RGB), xap xi
-TRIGGER_LINE = 450
-PLANE_FILE = Path("plane.json")
+ROI = (135, 250, 506, 410)  # Vung xet (x1, y1, x2, y2), pixel anh mau 640x480, tinh ca bien. None = ca frame
+HFOV_DEG = 90.0            # FOV ngang camera RGB D455 (depth da align theo RGB), xap xi - chi dung cho do nghieng
+TRIGGER_LINE = 450         # vach doc ve len anh RGB (chi de nhin)
 
 # Hieu chinh mat phang
 INLIER_MM = 2.0            # Diem cach mat phang < bay nhieu mm -> thuoc be mat
@@ -64,94 +46,10 @@ TRACK_MIN_FRAMES = 3       # Vat xuat hien it hon -> bo qua (nhieu, tay luot qua
 POS_ALPHA, POS_BETA = 0.4, 0.1  # Loc alpha-beta cho tam vat (bam theo bang tai, it tre)
 SHAPE_ALPHA = 0.2          # Lam muot kich thuoc / goc cua hinh chu nhat
 HEIGHT_WINDOW = 9          # Chieu cao hien thi = trung vi N frame gan nhat
-PRINT_FRAMES = True        # In dong ket qua moi frame (False: chi in tong ket moi vat)
 
 # Hien thi
 HEIGHT_VIS_MAX_MM = 30.0   # Thang mau ban do chieu cao 0..muc nay
-
-# Giai ma video gia mau
-JET_MAX_DIST = 60          # Mau lech qua xa thang JET -> depth khong hop le
-DARK_THRESH = 50           # Pixel gan den (depth = 0 luc ghi) -> khong hop le
 # ======================================================
-
-
-# ---------------- Giai ma depth ----------------
-def build_jet_lut():
-    """Bang tra 64x64x64 (BGR >> 2) -> (chi so JET 0-255, khoang cach mau)."""
-    jet = cv2.applyColorMap(np.arange(256, dtype=np.uint8).reshape(-1, 1), cv2.COLORMAP_JET)
-    jet = jet.reshape(256, 3).astype(np.int32)
-    levels = np.arange(64) * 4 + 2
-    b, g, r = np.meshgrid(levels, levels, levels, indexing="ij")
-    cells = np.stack([b.ravel(), g.ravel(), r.ravel()], axis=1)
-    idx = np.empty(len(cells), np.uint8)
-    dist = np.empty(len(cells), np.float32)
-    step = 8192
-    for s in range(0, len(cells), step):
-        d2 = ((cells[s:s + step, None, :] - jet[None]) ** 2).sum(axis=2)
-        best = d2.argmin(axis=1)
-        idx[s:s + step] = best
-        dist[s:s + step] = np.sqrt(d2[np.arange(len(best)), best])
-    return idx.reshape(64, 64, 64), dist.reshape(64, 64, 64)
-
-
-def jet_to_depth_m(bgr, lut):
-    """Anh gia mau JET -> depth (m), NaN = khong hop le. Nguoc voi depth_to_colormap khi ghi."""
-    idx_lut, dist_lut = lut
-    q = bgr >> 2
-    b, g, r = q[..., 0], q[..., 1], q[..., 2]
-    idx = idx_lut[b, g, r].astype(np.float32)
-    depth = DEPTH_MAX_M - idx * ((DEPTH_MAX_M - DEPTH_MIN_M) / 255.0)
-    invalid = (bgr.max(axis=2) < DARK_THRESH) | (dist_lut[b, g, r] > JET_MAX_DIST)
-    depth[invalid] = np.nan
-    return depth
-
-
-def z16_to_depth_m(z16):
-    depth = z16.astype(np.float32) * DEPTH_SCALE
-    depth[z16 == 0] = np.nan
-    return depth
-
-
-def depth_frames(path, lut, sl=None):
-    """Sinh tung frame depth (m). sl: (slice_y, slice_x) -> chi giai ma vung nay (nhanh hon)."""
-    sl = sl or (slice(None), slice(None))
-    if path.is_dir():
-        files = sorted(path.glob("*.png"))
-        if not files:
-            raise RuntimeError(f"Khong co file PNG trong {path}")
-        for f in files:
-            z16 = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
-            if z16 is None or z16.dtype != np.uint16:
-                raise RuntimeError(f"{f.name} khong phai PNG depth 16-bit")
-            yield z16_to_depth_m(z16[sl])
-    else:
-        cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
-            raise RuntimeError(f"Khong mo duoc video {path}")
-        try:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                yield jet_to_depth_m(frame[sl], lut)
-        finally:
-            cap.release()
-
-
-def frame_size(path):
-    """(h, w) cua nguon depth."""
-    if path.is_dir():
-        f = next(iter(sorted(path.glob("*.png"))), None)
-        img = cv2.imread(str(f), cv2.IMREAD_UNCHANGED) if f else None
-        if img is None:
-            raise SystemExit(f"Khong doc duoc PNG trong {path}")
-        return img.shape[:2]
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
-        raise SystemExit(f"Khong mo duoc video {path}")
-    size = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    cap.release()
-    return size
 
 
 def roi_slices(shape):
@@ -190,12 +88,11 @@ def robust_plane(u, v, z):
     return coef, res, keep
 
 
-def fit_and_save_plane(crops_mm, shape, source, frames, plane_file=None):
+def fit_and_save_plane(crops_mm, shape, source, frames, plane_file):
     """Fit mat phang tu cac frame bang tai trong (vung ROI, mm, NaN = khong hop le) va luu file.
 
     Dung chung cho hieu chinh tu video va tu camera truc tiep. Tra ve dict da luu.
     """
-    plane_file = plane_file or PLANE_FILE
     sl = roi_slices(shape)
     y0, x0 = sl[0].start, sl[1].start
     us, vs, zs = [], [], []
@@ -232,25 +129,10 @@ def fit_and_save_plane(crops_mm, shape, source, frames, plane_file=None):
     return data
 
 
-def calibrate(path, lut, start, n):
-    shape = frame_size(path)
-    sl = roi_slices(shape)
-    crops = []
-    for i, dm in enumerate(depth_frames(path, lut, sl)):
-        if i < start:
-            continue
-        if i >= start + n:
-            break
-        crops.append(dm * 1000.0)
-    if not crops:
-        raise SystemExit(f"Khong co frame {start} trong {path}")
-    fit_and_save_plane(crops, shape, path, [start, start + len(crops) - 1])
-
-
-def load_plane(shape, plane_file=None):
-    plane_file = Path(plane_file or PLANE_FILE)
+def load_plane(shape, plane_file):
+    plane_file = Path(plane_file)
     if not plane_file.exists():
-        raise SystemExit(f"Chua co {plane_file}. Chay truoc: python max_height.py --calibrate")
+        raise SystemExit(f"Chua co {plane_file}. De bang tai TRONG roi bam 'Hieu chinh bang tai' tren GUI.")
     data = json.loads(plane_file.read_text())
     if tuple(data["shape"]) != tuple(shape):
         raise SystemExit(f"{plane_file} hieu chinh cho frame {data['shape']}, nguon hien tai {list(shape)}."
@@ -469,11 +351,6 @@ class Tracker:
         self.tracks = [t for t in self.tracks if t.misses <= TRACK_MAX_MISSES]
         return [t.summary() for t in done if len(t.heights) >= TRACK_MIN_FRAMES]
 
-    def flush(self):
-        """Ket thuc video: tra ve tong ket cac vat con dang theo doi."""
-        done, self.tracks = self.tracks, []
-        return [t.summary() for t in done if len(t.heights) >= TRACK_MIN_FRAMES]
-
     def visible(self):
         """Vat dang hien thi (da xuat hien du so frame, chua mat dau)."""
         return [t for t in self.tracks if len(t.heights) >= TRACK_MIN_FRAMES and t.misses == 0]
@@ -504,124 +381,8 @@ def height_to_colormap(height, valid):
     return out
 
 
-def wait_key(paused):
-    """Tra ve (paused, quit). SPACE/P: tam dung, N: frame ke tiep, Q/ESC: thoat."""
-    while True:
-        key = cv2.waitKey(30 if paused else 1) & 0xFF
-        if key in (ord("q"), 27):
-            return paused, True
-        if key in (ord(" "), ord("p")):
-            paused = not paused
-            print("|| Tam dung (SPACE: tiep tuc, N: frame ke tiep)" if paused else "> Tiep tuc")
-            if not paused:
-                return paused, False
-        elif key == ord("n") and paused:
-            return paused, False
-        elif not paused:
-            return paused, False
-
-
-def main():
-    ap = argparse.ArgumentParser(description="In chieu cao lon nhat cua vat so voi bang tai.")
-    ap.add_argument("depth", type=Path, nargs="?", default=Path("depth_color.mp4"),
-                    help="depth_color.mp4 hoac thu muc PNG 16-bit (mac dinh depth_color.mp4)")
-    ap.add_argument("rgb", type=Path, nargs="?", default=Path("rgb.mp4"),
-                    help="rgb.mp4 de tham chieu (mac dinh rgb.mp4)")
-    ap.add_argument("--calibrate", action="store_true", help="do mat phang bang tai trong, luu plane.json")
-    ap.add_argument("--frame", type=int, default=0, help="frame bat dau khi hieu chinh")
-    ap.add_argument("--n", type=int, default=30, help="so frame dung khi hieu chinh")
-    ap.add_argument("--plane", type=Path, default=PLANE_FILE,
-                    help="file mat phang (mac dinh plane.json; anh chup tu camera: plane_live.json)")
-    ap.add_argument("--no-show", action="store_true", help="khong mo cua so, chi in ket qua")
-    args = ap.parse_args()
-    globals()["PLANE_FILE"] = args.plane
-
-    lut = build_jet_lut()
-    if args.calibrate:
-        calibrate(args.depth, lut, args.frame, args.n)
-        return
-
-    shape = frame_size(args.depth)
-    plane = load_plane(shape, args.plane)
-    det = Detector(plane, shape)
-    show = not args.no_show
-    print(f"Depth: {args.depth} ({'PNG 16-bit' if args.depth.is_dir() else 'gia mau JET'})"
-          f" | mat phang: {PLANE_FILE} ({plane['time']}, nghieng {plane['tilt_deg']:.2f} deg,"
-          f" cach {plane['distance_mm']:.0f} mm)")
-
-    rgb_cap = None
-    if show:
-        if args.rgb.exists():
-            rgb_cap = cv2.VideoCapture(str(args.rgb))
-        if rgb_cap is None or not rgb_cap.isOpened():
-            print(f"Canh bao: khong mo duoc {args.rgb}, bo qua cua so RGB tham chieu.")
-            rgb_cap = None
-        print("Phim: SPACE/P tam dung | N frame ke tiep (khi tam dung) | Q/ESC thoat")
-
-    tracker = Tracker()
-    parts = []
-    num_frames = 0
-    t_proc = 0.0
-    warned = False
-    paused = False
-    try:
-        for i, depth_m in enumerate(depth_frames(args.depth, lut, det.sl)):
-            num_frames += 1
-            t = time.perf_counter()
-            r = det.process(depth_m * 1000.0)
-            for s in tracker.update(r["objects"], i):
-                print(format_summary(s))
-                parts.append(s)
-            t_proc += time.perf_counter() - t
-
-            off = r["surf_offset"]
-            if not warned and abs(off) > RECAL_WARN_MM:
-                print(f"CANH BAO: bang tai da troi {off:+.1f} mm so voi mat phang da luu"
-                      " -> camera bi xe dich? Nen chay lai --calibrate.")
-                warned = True
-            if PRINT_FRAMES:
-                vis = tracker.visible()
-                if not vis:
-                    print(f"frame {i:5d}: khong co vat | be mat troi {off:+.2f} mm")
-                for tr in vis:
-                    o = tr.obj
-                    print(f"frame {i:5d}: #{tr.id} cao {o['h']:6.1f} mm (muot {tr.height_now():5.1f})"
-                          f" tai (x={o['x']:3d}, y={o['y']:3d}) | Z {o['z']:6.1f} mm | vat {o['px']} px"
-                          f"{' | cham bien ROI' if o['border'] else ''} | be mat troi {off:+.2f} mm")
-
-            if show:
-                hmap = height_to_colormap(r["height"], r["valid"])
-                draw_tracks(hmap, tracker.visible(), (det.x0, det.y0))
-                cv2.imshow("Chieu cao (ROI)", hmap)
-                cv2.imshow("Vat | Canh depth (ROI) - tho, chua lam muot",
-                           np.hstack([r["obj"], r["edges"]]).astype(np.uint8) * 255)
-                if rgb_cap is not None:
-                    ok, ref = rgb_cap.read()
-                    if ok:
-                        if ROI is not None:
-                            cv2.rectangle(ref, ROI[:2], ROI[2:], (0, 255, 0), 1)
-                        draw_tracks(ref, tracker.visible())
-                        cv2.putText(ref, f"frame {i}", (10, 25),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-                        cv2.imshow("RGB goc (tham chieu)", ref)
-                paused, quit_ = wait_key(paused)
-                if quit_:
-                    break
-    finally:
-        if rgb_cap is not None:
-            rgb_cap.release()
-        if show:
-            cv2.destroyAllWindows()
-
-    for s in tracker.flush():
-        print(format_summary(s))
-        parts.append(s)
-    print(f"\nDa xu ly {num_frames} frame | xu ly trung binh {1000 * t_proc / max(num_frames, 1):.1f} ms/frame"
-          " (khong tinh giai ma video)")
-    print(f"So vat da di qua: {len(parts)}")
-    for s in parts:
-        print("  " + format_summary(s)[3:])
-
-
-if __name__ == "__main__":
-    main()
+def long_side(w, h, a):
+    """Hinh chu nhat OpenCV (w, h, goc) -> (dai, rong, goc canh dai trong (-90, 90])."""
+    if w < h:
+        w, h, a = h, w, a + 90.0
+    return w, h, (a + 90.0) % 180.0 - 90.0

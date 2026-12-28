@@ -233,12 +233,6 @@
                                                                   VerticalAlignment="Center" Margin="4,0,0,0"/>
                                                     </Grid>
                                                 </Expander>
-
-                                                <Separator Margin="0,4" Background="#DDDDDD"/>
-                                                <TextBlock Text="JSON thử (giả lập Camera):" FontSize="11" Foreground="Gray" Margin="0,2,0,0"/>
-                                                <TextBox Text="{Binding InputCameraJson}" Classes="input"/>
-                                                <Button Content="Apply Camera JSON (Test)" Height="24" Margin="0,2,0,0" Background="#7B1FA2" Foreground="White" FontSize="11"
-                                                        Command="{Binding ApplyCameraJsonCommand}"/>
                                             </StackPanel>
                                         </c:GroupBox>
                                     </StackPanel>
@@ -366,7 +360,7 @@
             <!-- CỘT 3: CHƯƠNG TRÌNH + JSON GẦN NHẤT                                 -->
             <!-- =================================================================== -->
             <c:GroupBox Header="PROGRAMMING" Grid.Column="2" Margin="5">
-                <Grid RowDefinitions="Auto,*,Auto,Auto">
+                <Grid RowDefinitions="Auto,*,Auto,Auto,Auto">
 
                     <Border Grid.Row="0" Background="#F5F5F7" BorderBrush="#DCDCDC" BorderThickness="1" CornerRadius="3" Padding="6,4" Margin="2,2,2,4">
                         <DockPanel>
@@ -444,7 +438,88 @@
                         </ListBox.DataTemplates>
                     </ListBox>
 
-                    <UniformGrid Rows="1" Columns="2" Grid.Row="2" Margin="2,6,2,2">
+                    <!-- Sửa khối đang chọn: sửa trên bản sao (EditingBlock), ÁP DỤNG mới ghi vào chương trình,
+                         HUỶ bỏ thay đổi. Cả hai đều bỏ chọn khối -> khung đóng. Khoá khi chương trình đang chạy. -->
+                    <Border Grid.Row="2" Background="#FAFAFA" BorderBrush="#DCDCDC" BorderThickness="1" CornerRadius="3"
+                            Padding="6,4" Margin="2,4,2,0"
+                            IsVisible="{Binding EditingBlock, Converter={x:Static ObjectConverters.IsNotNull}}"
+                            IsEnabled="{Binding !IsProgramRunning}">
+                        <StackPanel>
+                            <TextBlock Text="SỬA KHỐI ĐANG CHỌN" FontSize="11" FontWeight="Bold" Foreground="Gray" Margin="0,0,0,2"/>
+                            <ContentControl Content="{Binding EditingBlock}">
+                                <ContentControl.DataTemplates>
+                                    <DataTemplate DataType="models:MoveBlock">
+                                        <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto,Auto,Auto">
+                                            <TextBlock Grid.Row="0" Grid.Column="0" Text="X" Classes="label"/>
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding X}" Classes="input"/>
+                                            <TextBlock Grid.Row="0" Grid.Column="2" Text="Y" Classes="label" Margin="4,0,0,0"/>
+                                            <TextBox Grid.Row="0" Grid.Column="3" Text="{Binding Y}" Classes="input"/>
+                                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Z" Classes="label"/>
+                                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Z}" Classes="input"/>
+                                            <TextBlock Grid.Row="1" Grid.Column="2" Text="Θ" Classes="label" Margin="4,0,0,0"/>
+                                            <TextBox Grid.Row="1" Grid.Column="3" Text="{Binding Theta}" Classes="input"/>
+                                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Time (ms)" Classes="label"/>
+                                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Time}" Classes="input"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                    <DataTemplate DataType="models:LineBlock">
+                                        <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto,Auto,Auto">
+                                            <TextBlock Grid.Row="0" Grid.Column="0" Text="X" Classes="label"/>
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding X}" Classes="input"/>
+                                            <TextBlock Grid.Row="0" Grid.Column="2" Text="Y" Classes="label" Margin="4,0,0,0"/>
+                                            <TextBox Grid.Row="0" Grid.Column="3" Text="{Binding Y}" Classes="input"/>
+                                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Z" Classes="label"/>
+                                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Z}" Classes="input"/>
+                                            <TextBlock Grid.Row="1" Grid.Column="2" Text="Θ" Classes="label" Margin="4,0,0,0"/>
+                                            <TextBox Grid.Row="1" Grid.Column="3" Text="{Binding Theta}" Classes="input"/>
+                                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Speed" Classes="label" ToolTip.Tip="mm/s"/>
+                                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Speed}" Classes="input"/>
+                                            <TextBlock Grid.Row="2" Grid.Column="2" Text="Acc" Classes="label" Margin="4,0,0,0" ToolTip.Tip="mm/s² – tăng/giảm tốc của đoạn thẳng (IPC lập quỹ đạo)"/>
+                                            <TextBox Grid.Row="2" Grid.Column="3" Text="{Binding Acc}" Classes="input"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                    <DataTemplate DataType="models:DelayBlock">
+                                        <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto">
+                                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Delay (ms)" Classes="label"/>
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding DelayMs}" Classes="input"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                    <DataTemplate DataType="models:GpioBlock">
+                                        <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto">
+                                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Pin" Classes="label"/>
+                                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Pin}" Classes="input"/>
+                                            <TextBlock Grid.Row="0" Grid.Column="2" Text="Value" Classes="label" Margin="4,0,0,0" ToolTip.Tip="0 hoặc 1"/>
+                                            <TextBox Grid.Row="0" Grid.Column="3" Text="{Binding Value}" Classes="input"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                    <DataTemplate DataType="models:IfBranchBlock">
+                                        <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto">
+                                            <TextBlock Grid.Column="0" Text="ID camera" Classes="label"/>
+                                            <TextBox Grid.Column="1" Text="{Binding ConditionId}" Classes="input"/>
+                                            <CheckBox Grid.Column="2" Grid.ColumnSpan="2" Content="IF (bỏ chọn = ELSEIF)" IsChecked="{Binding IsFirstIf}"
+                                                      VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                    <DataTemplate DataType="models:ElseBranchBlock">
+                                        <TextBlock Text="(khối này không có tham số)" FontSize="11" Foreground="Gray"/>
+                                    </DataTemplate>
+                                    <DataTemplate DataType="models:EndIfBlock">
+                                        <TextBlock Text="(khối này không có tham số)" FontSize="11" Foreground="Gray"/>
+                                    </DataTemplate>
+                                </ContentControl.DataTemplates>
+                            </ContentControl>
+                            <UniformGrid Rows="1" Columns="2" Margin="0,4,0,0">
+                                <Button Content="ÁP DỤNG" Margin="0,0,2,0" Height="26" Background="#2E7D32" Foreground="White" FontWeight="Bold"
+                                        HorizontalContentAlignment="Center" Command="{Binding ApplyBlockEditCommand}"
+                                        ToolTip.Tip="Ghi các giá trị vừa sửa vào khối trong chương trình và đóng khung sửa"/>
+                                <Button Content="HUỶ" Margin="2,0,0,0" Height="26" Background="#757575" Foreground="White" FontWeight="Bold"
+                                        HorizontalContentAlignment="Center" Command="{Binding CancelBlockEditCommand}"
+                                        ToolTip.Tip="Bỏ các thay đổi và đóng khung sửa"/>
+                            </UniformGrid>
+                        </StackPanel>
+                    </Border>
+
+                    <UniformGrid Rows="1" Columns="2" Grid.Row="3" Margin="2,6,2,2">
                         <Button Content="DELETE LINE" Margin="2,0" Height="32" Background="Firebrick" Foreground="White" FontWeight="Bold"
                                 Command="{Binding DeleteProgramBlockCommand}" ToolTip.Tip="Xoá khối đang chọn"/>
                         <Button Content="CLEAR ALL" Margin="2,0" Height="32" Background="DarkRed" Foreground="White" FontWeight="Bold"
@@ -452,7 +527,7 @@
                     </UniformGrid>
 
                     <!-- Gói JSON gần nhất gửi xuống IPC / nhận từ Camera (để kiểm tra trực quan) -->
-                    <Expander Grid.Row="3" Header="JSON gần nhất" Margin="2,6,2,2" HorizontalAlignment="Stretch">
+                    <Expander Grid.Row="4" Header="JSON gần nhất" Margin="2,6,2,2" HorizontalAlignment="Stretch">
                         <StackPanel>
                             <TextBlock Text="STA → IPC:" FontSize="11" Foreground="Gray"/>
                             <TextBox Text="{Binding LastTxJson, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True"

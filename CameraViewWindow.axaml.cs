@@ -11,14 +11,13 @@ using DUC_GUI.Services;
 namespace DUC_GUI
 {
     /// <summary>
-    /// Cửa sổ xem camera D455 (Window > Camera): tách vật (RGB + viền vật, chiều cao), RGB và depth giả màu
+    /// Cửa sổ xem camera D455 (Window > Camera): tách vật - RGB + viền vật, bản đồ chiều cao (ROI) và danh sách vật
     /// từ camera/camera_service.py.
     /// Chỉ nhận hình khi cửa sổ đang mở; bấm X chỉ ẩn cửa sổ và ngắt luồng.
     /// </summary>
     public partial class CameraViewWindow : Window
     {
         private readonly Channel         _color;
-        private readonly Channel         _depth;
         private readonly Channel         _height;
         private readonly DispatcherTimer _statusTimer;
         private readonly DispatcherTimer _isoTimer;     // hỏi trạng thái tách vật (GET /status)
@@ -30,8 +29,7 @@ namespace DUC_GUI
         {
             InitializeComponent();
             TxtUrl.Text = RobotParameters.CameraViewUrl;
-            _color  = new Channel("RGB",       "color.mjpg",  ImgIsoColor, ImgBothColor, ImgColor);
-            _depth  = new Channel("Depth",     "depth.mjpg",  ImgBothDepth, ImgDepth);
+            _color  = new Channel("RGB",       "color.mjpg",  ImgIsoColor);
             _height = new Channel("Chiều cao", "height.mjpg", ImgIsoHeight);
             _statusTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => UpdateStatus());
             _isoTimer    = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background, async (_, _) => await PollIsolationAsync());
@@ -73,7 +71,6 @@ namespace DUC_GUI
             _baseUrl    = baseUrl;
 
             _color.Start(baseUrl);
-            _depth.Start(baseUrl);
             _height.Start(baseUrl);
             BtnConnect.Content = "Ngắt";
             _statusTimer.Start();
@@ -84,7 +81,6 @@ namespace DUC_GUI
         private void StopStreams()
         {
             _color.Stop();
-            _depth.Stop();
             _height.Stop();
             _statusTimer.Stop();
             _isoTimer.Stop();
@@ -101,7 +97,7 @@ namespace DUC_GUI
         }
 
         private void UpdateStatus() =>
-            TxtStatus.Text = $"{_color.Report()}     |     {_depth.Report()}     |     {_height.Report()}";
+            TxtStatus.Text = $"{_color.Report()}     |     {_height.Report()}";
 
         // ===================================================================================
         // Tách vật: trạng thái hiệu chỉnh / độ trôi / danh sách vật (camera/object_isolation.py)
@@ -203,7 +199,7 @@ namespace DUC_GUI
         }
 
         // ===================================================================================
-        // Một luồng ảnh (RGB hoặc Depth) hiển thị lên một hay nhiều ô Image.
+        // Một luồng ảnh (RGB hoặc chiều cao) hiển thị lên một hay nhiều ô Image.
         // Giải mã JPEG trên luồng nền; luồng UI chỉ nhận ảnh MỚI NHẤT (ảnh cũ chưa kịp vẽ bị bỏ)
         // nên giao diện không bị dồn hàng khi máy chậm.
         // ===================================================================================

@@ -259,8 +259,6 @@ namespace DUC_GUI.ViewModels
         private string _inputIfConditionId = "1";
         public string InputIfConditionId { get => _inputIfConditionId; set => Set(ref _inputIfConditionId, value); }
 
-        private string _inputCameraJson = "{\"camera_detect_id\":1,\"x\":150,\"y\":-250,\"z\":-60,\"theta\":20}";
-        public string InputCameraJson { get => _inputCameraJson; set => Set(ref _inputCameraJson, value); }
 
         // Cài đặt bám & gắp vật trên băng tải
         public string ConveyorVx      { get; set; } = RobotParameters.ConveyorVx.ToString(Inv);
@@ -282,11 +280,19 @@ namespace DUC_GUI.ViewModels
         public ObservableCollection<ProgramBlock> ProgramBlocks { get; } = [];
 
         private ProgramBlock? _selectedProgramBlock;
-        public ProgramBlock? SelectedProgramBlock { get => _selectedProgramBlock; set => Set(ref _selectedProgramBlock, value); }
+        public ProgramBlock? SelectedProgramBlock
+        {
+            get => _selectedProgramBlock;
+            set { if (Set(ref _selectedProgramBlock, value)) EditingBlock = value?.Clone(); }
+        }
+
+        // Bản sao của khối đang chọn cho khung "SỬA KHỐI": chỉ ghi vào chương trình khi bấm ÁP DỤNG.
+        // ÁP DỤNG / HUỶ đều bỏ chọn khối -> khung sửa đóng. Chọn khối khác khi chưa áp dụng -> bỏ các thay đổi.
+        private ProgramBlock? _editingBlock;
+        public ProgramBlock? EditingBlock { get => _editingBlock; private set => Set(ref _editingBlock, value); }
 
         private CancellationTokenSource? _executionCts;
         private TaskCompletionSource<CameraDetection>? _cameraWaiter;
-        private CameraDetection? _testDetection;
         private readonly ConcurrentDictionary<int, TaskCompletionSource<IpcEvent>> _pendingPrograms = new();
         private int _programId;
 
@@ -316,8 +322,9 @@ namespace DUC_GUI.ViewModels
         public ICommand AddElseBranchCommand      { get; }
         public ICommand AddEndIfCommand           { get; }
         public ICommand DeleteProgramBlockCommand { get; }
+        public ICommand ApplyBlockEditCommand     { get; }
+        public ICommand CancelBlockEditCommand    { get; }
         public ICommand ClearProgramBlocksCommand { get; }
-        public ICommand ApplyCameraJsonCommand    { get; }
 
         /// <summary>Log hiển thị lên cửa sổ Console (đã gắn giờ).</summary>
         public event Action<string>? LogLine;
@@ -358,8 +365,18 @@ namespace DUC_GUI.ViewModels
             AddElseBranchCommand      = new RobotCommand(_ => ProgramBlocks.Add(new ElseBranchBlock()));
             AddEndIfCommand           = new RobotCommand(_ => ProgramBlocks.Add(new EndIfBlock()));
             DeleteProgramBlockCommand = new RobotCommand(_ => { if (SelectedProgramBlock != null) ProgramBlocks.Remove(SelectedProgramBlock); });
+            ApplyBlockEditCommand     = new RobotCommand(_ =>
+            {
+                int i = SelectedProgramBlock == null ? -1 : ProgramBlocks.IndexOf(SelectedProgramBlock);
+                if (i < 0 || EditingBlock == null || IsProgramRunning) return;
+                var edited = EditingBlock;
+                ProgramBlocks[i]     = edited;   // bản đã sửa thay khối cũ
+                SelectedProgramBlock = null;     // bỏ chọn -> đóng khung sửa (bấm lại khối để sửa tiếp)
+                LogUi($"Đã áp dụng khối {i + 1}: {edited.BlockType}  {edited.DisplaySummary}");
+            });
+            // Bỏ chọn -> EditingBlock = null: đóng khung sửa, bản sao (và các thay đổi) bị bỏ
+            CancelBlockEditCommand    = new RobotCommand(_ => SelectedProgramBlock = null);
             ClearProgramBlocksCommand = new RobotCommand(_ => ProgramBlocks.Clear());
-            ApplyCameraJsonCommand    = new RobotCommand(_ => ExecuteApplyCameraJson());
 
             _ipc.LogLine            += Log;
             _ipc.ConnectionChanged  += up => _ui.InvokeAsync(() => OnConnectionChanged(up));
@@ -692,7 +709,6 @@ namespace DUC_GUI.ViewModels
         private void CancelProgram()
         {
             _executionCts?.Cancel();
-            _testDetection = null;
         }
 
         private async Task RunBlocksAsync(List<ProgramBlock> blocks, CancellationToken token)
@@ -743,9 +759,6 @@ namespace DUC_GUI.ViewModels
 
         private async Task<CameraDetection> WaitCameraAsync(CancellationToken token)
         {
-            var pending = Interlocked.Exchange(ref _testDetection, null);
-            if (pending != null) return pending;
-
             var tcs = new TaskCompletionSource<CameraDetection>(TaskCreationOptions.RunContinuationsAsynchronously);
             _cameraWaiter = tcs;
             try { return await tcs.Task.WaitAsync(token); }
@@ -895,32 +908,6 @@ namespace DUC_GUI.ViewModels
             int end = start;
             while (end < endIf && blocks[end] is not (IfBranchBlock or ElseBranchBlock or EndIfBlock)) end++;
             return (start, end);
-        }
-
-        // Thử nhanh bằng JSON dán tay (không cần Python): nếu engine chưa chạy thì chạy luôn
-        private void ExecuteApplyCameraJson()
-        {
-            if (!CameraServer.TryParse(InputCameraJson, out var det))
-            {
-                LogUi("JSON camera không hợp lệ (cần camera_detect_id/ID, x, y, z, theta).");
-                return;
-            }
-            LastCameraJson = det.Raw;
-            CameraDetectId = det.Id;
-            if (_cameraWaiter?.TrySetResult(det) == true) return;
-
-            _testDetection = det;   // engine sẽ dùng khi tới lượt chờ camera
-            if (!IsProgramRunning)
-            {
-                if (!ProgramBlocks.OfType<IfBranchBlock>().Any())
-                {
-                    ProgramBlocks.Add(new IfBranchBlock { ConditionId = det.Id, IsFirstIf = true });
-                    ProgramBlocks.Add(new ElseBranchBlock());
-                    ProgramBlocks.Add(new EndIfBlock());
-                    LogUi("Tạo chương trình thử: IF [ID] / ELSE / END.");
-                }
-                _ = ExecuteProgramAsync();
-            }
         }
 
         // ===================================================================================
